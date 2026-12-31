@@ -1,0 +1,149 @@
+---
+description: MUST USE for writing or editing pytest tests — functional-first behavior checks, test layout, boundary substitution, and test data
+globs:
+  - tests/**
+alwaysApply: false
+---
+
+# Tests
+
+Read `tests/conftest.py` before adding helpers.
+When tests need an HTTP fixture, merge only that fixture and its imports from sibling
+`CONFTEST.md`. Add `api_client` only for FastAPI projects; do not introduce unused HTTP
+libraries into CLI, worker or library test suites. Preserve existing fixtures.
+
+## Workflow
+
+1. Read the public entry point, neighboring tests, and `tests/conftest.py`.
+2. List the behavior and cases in the test docstring; choose the public API or use case that
+   exercises them.
+3. Put outcome-relevant values in the test, use factories for complex structures, and substitute
+   external boundaries through the container.
+4. Run the public flow and assert its observable result.
+5. Run the affected test file, then the modular test suite.
+
+## What belongs where
+
+| Place | Holds |
+|---|---|
+| Test body | Scenario data, asserts, one behavior |
+| `tests/conftest.py` | Session setup, HTTP mock routers, `TestClient`, `Container.reset()` |
+
+Keep data out of fixtures: fixtures that only supply payloads make tests harder to read and change.
+Duplicate literals and magic numbers are fine: inline the value where it is read.
+Every variable that affects the outcome lives inside the test function.
+
+Pin a literal only to a value the unit under test owns (its own settings fields, constants, or
+contract). Hardcoding an inherited base-class or upstream library default couples the test to
+upstream changes; assert against the source attribute or omit the check unless the unit explicitly
+overrides that value.
+
+Keep tests simple and flat, with no multi-level nesting or test-only abstraction layers.
+Factories for complex structures and shared stateless boundary doubles are explicit exceptions;
+they must not hide outcome-relevant values or calls to the system under test.
+Everything needed to understand a test should be in that test. Test code may repeat when that
+keeps the scenario local; DRY is secondary to readability.
+Open each test with a short docstring listing the cases it checks.
+One test checks one behavior; a pile of asserts usually means several cases.
+Assert observable outcomes (status, payload, persisted row), not object internals.
+
+For operations that select an object by ID, test with at least two objects so a fallback to the
+first item fails, and cover missing-ID rejection. For bulk operations that filter by status, test
+a mix of eligible and excluded records and assert skipped records remain unchanged. For adapters
+that carry credentials, add a failing-path test (connection drop and echoed-key error response
+rendered via `traceback.TracebackException.from_exception(exc, capture_locals=True)`) proving the
+secret never appears in traceback locals.
+
+## Functional tests first
+
+Prefer a functional test over a unit test: drive the public entry point (endpoint,
+use case, CLI command) and run the whole flow instead of checking one class in
+isolation. Do not test private functions or object internals directly. Substitute
+boundary dependencies with your own implementations through `Container.local(...)` /
+`Container.override(...)` (`python-architecture/python-di.mdc`), never by patching.
+
+## Stubs and mocks
+
+A **stub** imitates state or an object: it returns canned data for the scenario.
+A **mock** records interaction: assert it was called, and with which arguments.
+Keep both next to the test — inside the test function, or at module level when tests
+in the file share them. A stateless fake or shared adapter may live one level up
+(`conftest.py`, `factories.py`) when many tests reuse it. Complex structures and ORM
+objects come from factories (`python-polyfactory/python-polyfactory.mdc`); ORM objects only through factories.
+
+## Layout
+
+Tests are **modular** or **e2e**. Put them in **separate directories** — never in the same folder
+or the same file. Mirror `project/components/` and `project/infrastructure/` under each tree.
+
+```text
+tests/
+  conftest.py                         shared fixtures
+  test_modules/                       modular: mocks, no live third-party APIs
+    test_components/{name}/
+    test_infrastructure/
+    test_libs/
+  test_e2e/                           end-to-end: real GitLab, LLM, local infra
+    test_components/{name}/
+    test_infrastructure/
+```
+
+- **Modular** (`tests/test_modules/`): observable behavior through a use case or endpoint
+  (`api_client`). Stub adapters with `Container.local(...)` and HTTP fixtures. No external
+  network, production credentials, or live SaaS. Selected DB/Redis companions may use isolated local testcontainers.
+- **E2E** (`tests/test_e2e/`): full cycle against real collaborators. Default CI runs
+  `tests/test_modules/` only; e2e is an explicit command and needs the live stack.
+
+```bash
+uv run pytest tests/test_modules/
+uv run pytest tests/test_e2e/ -n0
+```
+
+Do not use `unittest.mock.patch` or `pytest-mock` (`mocker.patch`, `mocker.spy`) — if a patch is
+required, invert the dependency and inject a stub. Pair with `patch-linter` (PATCH001).
+Autouse: `Container.reset()` before and after each test.
+Settings overrides: `Settings.local` / `Settings.override` (`python-architecture/python-settings.mdc`).
+When auth or idempotency headers are single-use (for example replay-guarded `jti` tokens), inject
+a per-call factory fixture rather than a static header `dict`.
+
+## HTTP mocks
+
+Fixtures `zapros_mocks` (zapros `mock_http`), `httpx_responses` (respx), `aiohttp_responses`
+(aioresponses), `requests_mock` (requests-mock), `api_client`, and
+`openai_chat_completion_response` live in `CONFTEST.md`.
+For token-gated APIs, configure `api_client` with an explicit test token matching the
+test Settings override. The base fixture adds no authentication headers.
+
+```python
+from zapros import Response
+from zapros.matchers import path
+from zapros.mock import Mock
+
+def test_external_api(zapros_mocks):
+    zapros_mocks.add(
+        Mock.given(path("/data")).respond(Response(200, json={"result": "ok"})),
+    )
+```
+
+App adapters (`python-libs/python-base-client.mdc`) mock with `zapros_mocks`; httpx-based clients (the
+openai SDK) with `httpx_responses`, aiohttp with `aiohttp_responses`, `requests` with
+`requests_mock`.
+
+LLM/OpenAI-style calls: mock the chat-completions URL from `Settings()` with `httpx_responses`.
+JSON content is a **string** in `choices[0].message.content` — use `openai_chat_completion_response`.
+
+## Companion harnesses
+
+This rule stays stack-agnostic. When the repo gains a concern, install the matching catalog ID
+from `python-harness` (re-run the setup skill or copy that rule dir) and apply the companion patch
+below — do not invent local variants.
+
+| Need | Catalog ID | Also copy / merge |
+|---|---|---|
+| Generated test data (default with automated tests) | `python-polyfactory` | `FACTORIES.md` → `tests/factories.py`; add `FACTORIES_ORM.md` only with ORM |
+| Frozen clock in tests | `python-freezegun` | — |
+| Postgres / ORM tests | `python-sqlalchemy` + `python-db-sessions` | sibling `CONFTEST_DATABASE.md` → `tests/conftest.py`; companion patch in this file |
+| Redis cache tests | `python-redis` | Redis fixtures from `CACHE.md` → `tests/conftest.py`; companion patch in this file |
+
+Companion installation is owned by the setup skill. Its `COMPANION.md` instructions are
+catalog-only; installed rules must not depend on that file being present.

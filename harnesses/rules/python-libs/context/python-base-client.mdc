@@ -1,0 +1,143 @@
+---
+description: MUST USE for implementing outbound HTTP adapters with the selected sync or async client.
+globs:
+  - "**/infrastructure/base/http_client.py"
+  - "**/adapters/*.py"
+alwaysApply: false
+---
+
+# Outbound HTTP adapters
+
+Choose one implementation for `project/infrastructure/base/http_client.py`:
+
+- async service: copy the catalog `python-libs/ASYNC_CLIENT.md` template (`zapros.AsyncClient`, orjson, llm_common);
+- sync service: copy the catalog `python-libs/SYNC_CLIENT.md` template (`zapros.Client`, orjson, llm_common).
+
+Install only the implementation the developer selects; do not combine both clients in one module.
+New external HTTP API → a module under `project/infrastructure/adapters/`. Subclass or compose the
+selected `AsyncApi` or `SyncApi`. `layers.toml`: `http_client` is **adapters**, not presentation.
+
+When zapros needs a level different from root, add `HTTP_REQUESTS_LOG_LEVEL` to
+`SettingsValidator` and configure the `zapros` logger with it
+(`python-architecture/python-development-rules.mdc`).
+
+`name_for_monitoring` is required (API clients suffix `_api`). When the path is dynamic, pass
+`resource_for_monitoring` as a template with no IDs (`invoices/{invoice_id}`, not `invoices/123`).
+
+## Errors
+
+Map in `error_handling` so domain code never sees zapros exceptions
+(`python-architecture/python-exceptions.mdc`):
+
+| Failure | Raise |
+|---|---|
+| 4xx | `ClientError` |
+| 5xx | `ServerError` |
+| Other HTTP status | `ExternalApiError` |
+| Transport / timeout | `ExternalHTTPConnectionError` |
+
+Per-adapter subclasses of those types are optional. Override `error_handling` / `process_response` /
+`response_to_native` when the API needs extra mapping. HTTP status is `response.status`.
+
+## Connection and JSON
+
+Each `call_endpoint` opens its own `Session` (`zapros.Client` / `zapros.AsyncClient`) unless a
+`session` is passed. A passed session is borrowed: it is reused for connection pooling and never
+closed inside — open it outside (e.g. `with` / `async with` around a batch of calls, lifespan, or
+DI) and close it there. Decode JSON with
+orjson. Do not call `raise_for_status` — status mapping lives in `error_handling`.
+
+```python
+from pydantic import SecretStr
+
+
+class InvoicesClient:
+    def __init__(self, token: SecretStr) -> None:
+        self._token = token
+        self.api = AsyncApi(
+            "https://api.example.com",
+            name_for_monitoring="invoices_api",
+        )
+
+    async def get_invoice(self, invoice_id: str) -> dict:
+        return await self.api.call_endpoint(
+            f"invoices/{invoice_id}",
+            resource_for_monitoring="invoices/{invoice_id}",
+            headers={"Authorization": f"Bearer {self._token.get_secret_value()}"},
+        )
+```
+
+## Retry
+
+Use the decorators from `project.libs.retry` ([`python-retry`](python-retry.mdc)) on the adapter method, not inside
+`call_endpoint`. Retry only transport errors and 5xx responses; do not retry 4xx `ClientError`.
+The same decorator supports sync and async functions.
+
+```python
+from project.exceptions import ExternalHTTPConnectionError, ServerError
+from project.libs.retry import retry_on_exception
+
+class InvoicesClient:
+    @retry_on_exception(
+        (ExternalHTTPConnectionError, ServerError),
+        max_attempts=3,
+        delay=1,
+        backoff=2,
+    )
+    async def get_invoice(self, invoice_id: str) -> dict:
+        return await self.api.call_endpoint(f"invoices/{invoice_id}")
+```
+
+For the sync client, keep the decorator and remove only `async` / `await`:
+
+```python
+    @retry_on_exception(
+        (ExternalHTTPConnectionError, ServerError),
+        max_attempts=3,
+        delay=1,
+        backoff=2,
+    )
+    def get_invoice(self, invoice_id: str) -> dict:
+        return self.api.call_endpoint(f"invoices/{invoice_id}")
+```
+
+Use `retry_unless_exception` only when retrying unknown failures is intentional. List every
+non-retryable application error explicitly.
+
+## Monitoring
+
+`call_endpoint` notifies `Callback` methods: `request_callback`, `response_callback`,
+`error_callback`, `response_data_callback`. Default callbacks are `LoggingCallback` and
+`TelemetryCallback` (`is_build_metrics` / `http_tracking`). Subclass `Callback` for extra
+observation; do not put logs or metrics back into `call_endpoint`. Do not also wrap the selected
+session with another monitored client (double-count). Use `HttpxClientWithMonitoring` only for code
+that stays on httpx (third-party httpx clients) and needs tracking **without** this AppError mapping.
+
+## Credential redaction and response boundaries
+
+Failure reports and pytest tracebacks print local variables of every active stack frame. Protect
+secrets in transport code, not only in test or log config:
+
+- **Request side:** keep credentials wrapped in `SecretStr` or a `repr`-redacting wrapper until the
+  transport call; pass redacted headers into callbacks, and rebind masked values onto the caller's
+  variable name (for example inside `finally:` around `sess.request(...)`) rather than keeping a
+  plain-string local beside it. Never store raw auth headers on `self.headers` or log raw payloads
+  and auth headers (`Authorization`, `Proxy-Authorization`, `Cookie`, API-key/token headers).
+- **Adapter overrides for path/query credentials:** when an upstream API requires a token in the
+  URL path or query, override the client call path to pass only a template URL to callbacks,
+  telemetry, and exceptions, and suppress the third-party transport exception chain
+  (`raise ... from None`) after translation so transport locals cannot expose the secret URL.
+- **Adapter overrides for response scrubbing and size limits:** upstream refusals frequently echo
+  rejected credentials back in the response body. Read every response body through
+  `response_to_native` (never call `response.aread()` or `response.text` directly elsewhere). For
+  credential-bearing adapters, override `response_to_native` to scrub per-call presented secrets
+  (including bare tokens after auth schemes such as `Bearer`) before passing data to callbacks,
+  exceptions, or callers. For untrusted or potentially large streams, enforce an explicit maximum
+  response byte cap in `response_to_native` instead of buffering unbounded payloads into memory.
+
+## Tests
+
+Mock outbound calls with `zapros_mocks` (`python-tests/python-tests.mdc`). Do not `patch` zapros or the adapter.
+Stub the adapter in use-case tests via `Container.local(...)`.
+For credential-bearing adapters, include a failing-path test (connection drop and echoed-key error
+response with traceback locals rendered) asserting the token never appears.

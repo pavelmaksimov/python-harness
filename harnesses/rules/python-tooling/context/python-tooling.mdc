@@ -1,0 +1,39 @@
+---
+description: MUST USE for configuring Python tooling or applying the selected formatter, linter and logging conventions.
+alwaysApply: true
+---
+
+# Python tooling
+
+Default package root is `project/` (substitute if the repo uses another name).
+Tool versions and Ruff selects live in `pyproject.toml` — follow that file, do not invent a parallel config.
+
+Package manager: **uv**. Run Python and project tools with `uv run`.
+Write in the target's configured format — for a new stack the defaults are
+Black, Ruff lint, isort, and line length 120; avoid competing formatters or import sorters.
+Running formatters and linters over a change is the review stage's check.
+Prefer absolute imports. Configure pre-commit and requirements exports only when selected
+by the project workflow. Use uvloop when supported and selected by the runtime; preserve
+the standard event loop where platform compatibility requires it.
+
+## Logging
+
+Use `logger.exception` when an exception is swallowed, converted, or followed by a fallback.
+Skip a log when the exception is re-raised unchanged and the outer boundary already logs it.
+Expected control-flow branches do not need exception logs. Do not pass `extra=` on log calls.
+Never log credentials, authorization headers, secret URL parameters, raw payloads, or sensitive
+user data; redact at the logging boundary.
+Process-wide `dictConfig` / `setup_logging()` is covered by `python-architecture/python-logging.mdc`.
+
+## Hygiene
+
+Closed variant sets → `Enum`. Domain literals stay next to the domain code.
+Operational constants shared across components live in `Constants` (`python-architecture/python-settings.mdc`).
+Import from the concrete module. Avoid barrel reexports in application packages; preserve a library's documented public exports.
+Use guarded imports only for intentional optional dependencies. Add `__future__` imports
+only when required by the supported Python versions or annotation semantics.
+In async code use `asyncio.Lock()`, not `threading.Lock()`.
+For simple async resource lifecycles prefer `contextlib.asynccontextmanager`.
+Shape tabular data with SQL or annotated lists/dicts (`TypedDict`, dataclass). Do not add Pandas or Polars.
+Serialize with JSON (`orjson` where the stack already uses it), not pickle.
+Persist durable state in the database (or Redis/Valkey for explicitly ephemeral cache/coordination), not in module globals or ad-hoc files.

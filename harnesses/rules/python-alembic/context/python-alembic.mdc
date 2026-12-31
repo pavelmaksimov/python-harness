@@ -1,0 +1,51 @@
+---
+description: MUST USE for creating or reviewing Alembic migrations and migration execution plans.
+globs:
+  - "**/alembic.ini"
+  - "**/alembic/env.py"
+  - "**/alembic/versions/*.py"
+  - "**/alembic/script.py.mako"
+alwaysApply: false
+---
+
+# Alembic migrations
+
+Pair with `python-sqlalchemy/python-sqlalchemy.mdc` and `python-db-sessions/python-db-sessions.mdc`. Skip this harness when the repo creates
+tables from metadata only
+(`create_all` / `create_all_tables`). CLI and autogenerate behaviour come from Alembic
+(https://alembic.sqlalchemy.org/en/latest/tutorial.html); this rule owns layout.
+
+If `alembic/` is missing and the repo should migrate: `uv add alembic`, then
+`uv run alembic init -t async alembic`. Copy sibling `ENV.md` into `alembic/env.py` when that
+file is still the stock template. Leave `sqlalchemy.url` unset in `alembic.ini`. Keep stock
+`script.py.mako`. Default package root is `project/`.
+
+## Commands (`uv run`)
+
+| Need | Command |
+|---|---|
+| Autogenerate | `uv run alembic revision --autogenerate -m "…"` |
+| Empty revision | `uv run alembic revision -m "…"` |
+| Apply | `uv run alembic upgrade head` |
+| Roll back one | `uv run alembic downgrade -1` |
+| Current | `uv run alembic current` |
+| History | `uv run alembic history` |
+
+After a schema-affecting ORM change, autogenerate and review the revision against the intended
+schema change. Validate upgrade/downgrade on an isolated disposable test database.
+Autogenerate does not identify renames reliably; inspect drop/add operations and preserve data.
+Apply to a persistent database only within an authorized migration/deployment operation.
+
+Before changing branches, compare revision histories. Use a separate development database
+when they diverge; do not automatically downgrade a database to switch branches.
+
+## Layout
+
+- Revision scripts live in `alembic/versions/`, not under `project/`.
+- Do not import Alembic from application layers (`layers.toml` already bans it).
+- DSN from `Settings().SQLALCHEMY_DATABASE_DSN` (explicit or assembled from `DB_*`),
+  not from `alembic.ini`.
+- Online migrations: `create_async_engine` + `connection.run_sync` (async SQLAlchemy / `asyncpg`).
+- Import `project/components/**/models.py` so autogenerate sees tables. Do not rglob every `.py`.
+- `target_metadata`: shared `MetaData` / `Base` in `project.base.models` when that
+  module exists (`public_schema` or `Base.metadata`); otherwise the repo's existing `Base.metadata`.

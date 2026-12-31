@@ -1,9 +1,8 @@
 # Database conftest fixtures
 
-Merge into `tests/conftest.py` when `python-db-sessions` is installed (do not overwrite without asking).
-Requires `python-db-sessions` (`DATABASE.md` in the adapter) and `python-sqlalchemy` for ORM
-metadata. For ORM rows in tests, add `FACTORIES_ORM.md` to the Polyfactory rule and merge
-its template into `tests/factories.py`.
+Merge into `tests/conftest.py` when `python-db-sessions` is installed. Requires its `Database`
+adapter and `python-sqlalchemy` ORM metadata. For ORM rows in tests, add
+`FACTORIES_ORM.md` to the Polyfactory rule and merge its template into `tests/factories.py`.
 
 Add these imports to the existing conftest imports:
 
@@ -13,40 +12,41 @@ from sqlalchemy import create_engine
 from testcontainers.postgres import PostgresContainer
 
 from project.base.models import Base
-from project.infrastructure.adapters import database
+from project.infrastructure.adapters.database import Database
 ```
 
-Append after the HTTP mock section:
+Append after the HTTP mock section. The session-scoped fixture owns only the Postgres container
+and schema. Each test creates and closes its own async engine so connections never cross event
+loops.
 
 ```python
 # --- Database (Testcontainers) -----------------------------------------------
 
 
 @pytest.fixture(scope="session")
-def init_database(setup):
+def database_dsn(setup):
     with PostgresContainer("postgres:17.2") as postgres:
         async_dsn = postgres.get_connection_url(driver="asyncpg")
         sync_dsn = async_dsn.replace("postgresql+asyncpg://", "postgresql+psycopg://", 1)
-        with Settings.local(SQLALCHEMY_DATABASE_DSN=async_dsn, DB_SCHEMA=None):
-            sync_engine = create_engine(sync_dsn)
-            try:
-                Base.metadata.create_all(bind=sync_engine, checkfirst=True)
-            finally:
-                sync_engine.dispose()
-            yield
-            database.aengine_factory.cache_clear()
-            database.async_sessionmaker_factory.cache_clear()
+        sync_engine = create_engine(sync_dsn)
+        try:
+            Base.metadata.create_all(bind=sync_engine, checkfirst=True)
+        finally:
+            sync_engine.dispose()
+        yield async_dsn
 
 
 @pytest_asyncio.fixture
-async def asession(init_database):
-    database.aengine_factory.cache_clear()
-    database.async_sessionmaker_factory.cache_clear()
-    async with database.asession() as session:
-        async with session.begin() as transaction:
-            async with session.begin_nested():
-                yield session
-            await transaction.rollback()
+async def database_session(database_dsn):
+    with Settings.local(SQLALCHEMY_DATABASE_DSN=database_dsn, DB_SCHEMA=None):
+        database = Database()
+        with Container.local(database=database):
+            try:
+                async with database.transaction() as session:
+                    yield session
+                    await session.rollback()
+            finally:
+                await database.close()
 ```
 
 ## Usage
@@ -54,10 +54,12 @@ async def asession(init_database):
 ```python
 from tests.factories import UserFactory
 
-async def test_repo(asession):
-    # asession is already in a nested transaction; data rolls back after the test
+
+async def test_repo(database_session):
+    # Repositories and factories join this transaction; teardown rolls it back.
     user = await UserFactory.create_async(email="a@example.com")
     ...
 ```
 
-After a DSN change, call `cache_clear()` on the engine and sessionmaker factories.
+Tests resolve the adapter through `Container().database`. Do not clear engine caches or override
+module functions: each test owns one `Database`, one outer transaction, and a closed pool.

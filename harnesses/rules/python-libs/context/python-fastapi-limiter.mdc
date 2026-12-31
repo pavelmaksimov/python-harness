@@ -1,0 +1,89 @@
+---
+description: MUST USE for adding Redis-backed FastAPI route limits or managing their lifecycle.
+globs:
+  - "**/adapters/rate_limit.py"
+  - "**/endpoints.py"
+  - "**/apps/api.py"
+alwaysApply: false
+---
+
+# Rate limiting
+
+This template targets the fastapi-limiter 0.1.x API. Check the target lockfile and
+installed API before applying it; select a compatible version in project configuration:
+`await FastAPILimiter.init(redis)` once per process, then
+`Depends(RateLimiter(times=, seconds=))` on routers or endpoints. Endpoints need no extra
+`Request` parameter. Do not mix this API with decorator-based or pyrate-limiter-based releases.
+
+Install with `python-redis/python-redis.mdc`: the Redis client stays in
+`project/infrastructure/adapters/acache.py` (`redis_client()`) — one client, one `REDIS_*`
+Settings contract — and the limiter lifecycle lives in
+`project/infrastructure/adapters/rate_limit.py`. Counters share the app key prefix.
+
+```python
+from fastapi_limiter import FastAPILimiter
+
+from project.infrastructure.adapters.acache import redis_client
+from project.settings import Constants
+
+async def init_rate_limiter() -> None:
+    await FastAPILimiter.init(redis_client(), prefix=f"{Constants.REDIS_KEY_PREFIX}:rl")
+
+async def close_rate_limiter() -> None:
+    await FastAPILimiter.close()
+```
+
+Expose both as callables in `project/container.py`, for example
+`init_rate_limiter = LazyService(lambda _: import_object(
+"project.infrastructure.adapters.rate_limit:init_rate_limiter"))`, importing
+`import_object` from the shared structures module. Apply the same pattern for close. Do not use a string factory that calls the
+async function during resolution and caches its coroutine. Await them in the app lifespan in
+`project/infrastructure/apps/api.py`. Presentation never imports `redis` or the adapter
+module.
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    setup_logging()
+    await Container().init_rate_limiter()
+    try:
+        yield
+    finally:
+        await Container().close_rate_limiter()
+```
+
+## Applying limits
+
+```python
+router = APIRouter(dependencies=[Depends(RateLimiter(times=10, seconds=60))])
+
+@router.post("/orders/v1", dependencies=[Depends(RateLimiter(times=2, seconds=1))])
+async def create_order(...) -> ...:
+```
+
+- Several `RateLimiter`s on one route evaluate in order — strictest (smallest window and
+  count) first.
+- The default identifier is client IP + path (honors `X-Forwarded-For`); override
+  `identifier=` in `FastAPILimiter.init` to key by API token or user id on authenticated
+  APIs.
+- Keep the default callback (raises `HTTPException` 429 with `Retry-After`) so the app
+  exception handlers shape the body (`python-fastapi/python-fastapi.mdc`).
+- WebSockets: `WebSocketRateLimiter` as the dependency, `WebSocketRateLimitException` on
+  breach.
+- When limits differ per environment, read them from `Settings` and build the dependency
+  when constructing the router instead of repeating literals.
+
+## layers.toml
+
+```toml
+[libs.fastapi_limiter]
+allowed_in = ["presentation", "adapters"]
+```
+
+`redis` stays adapters/repositories only (`python-redis/python-redis.mdc`).
+
+## Tests
+
+Assert limits in e2e (`python-tests/python-tests.mdc`) with the Redis testcontainer fixture
+(`python-redis/python-redis.mdc`): N allowed calls, then 429 with `Retry-After`; `flushdb` between tests. Do
+not disable the limiter or `patch` `RateLimiter`.

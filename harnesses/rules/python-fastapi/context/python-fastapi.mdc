@@ -1,0 +1,116 @@
+---
+description: MUST USE for FastAPI endpoints and app setup — HTTP error boundary, routers, JSON serialization, URL versioning, SSE disconnects, and input/file limits
+globs:
+  - "**/endpoints.py"
+  - "**/apps/api.py"
+alwaysApply: false
+---
+
+# FastAPI HTTP adapter
+
+Runtime: FastAPI, Starlette, `sse-starlette`, uvicorn, uvloop, zapros, orjson, Pydantic v2.
+Prefer **zapros** over `requests` and `httpx` in application code.
+
+Install uvloop (`uv add uvloop`) and run uvicorn with `--loop uvloop`. Do not run FastAPI on
+the default asyncio loop in production or entry scripts.
+
+Endpoints live in `project.components.{name}.endpoints`. Register routers on the app in
+`project.infrastructure.apps.api`. Take dependencies from `Container()`, not from FastAPI `Depends`
+for domain objects.
+
+```bash
+uv run uvicorn project.infrastructure.apps.api:app --host 0.0.0.0 --loop uvloop
+```
+
+Call `setup_logging()` once in the app lifespan or `main.py` (`python-architecture/python-logging.mdc`).
+When FastAPI/uvicorn needs a level different from root, add `FASTAPI_LOG_LEVEL` to
+`SettingsValidator` and configure `uvicorn` and `fastapi` with it (`python-architecture/python-development-rules.mdc`).
+
+## Responses
+
+Use a shared envelope (`ApiResponse` / `ApiResponseSchema[T]` from `project.base.schemas`,
+`python-architecture`) as `response_model` when the OpenAPI shape matters.
+On FastAPI >= 0.131, `ORJSONResponse` and `UJSONResponse` are deprecated: return Pydantic models
+with a declared return type or `response_model` so FastAPI serializes directly to JSON bytes via
+Pydantic's Rust serializer (keep `ORJSONResponse` only on older FastAPI stacks or explicit project
+contracts; use `JSONResponse` only for raw status/header control). Passing unvalidated dicts or
+ORM instances through `response_model` adds validation cost on large payloads.
+
+Version **each path**, not the whole router: `/user/v1/list`. Breaking changes — including
+changing a published route's status code or response schema — get a new path; keep the old one
+with `deprecated=True` unless the breaking contract change is explicitly approved.
+
+Endpoints are success-path adapters: accept validated input, call a use case, and return its successful
+result. Application failures propagate as `AppError` (or a subclass) through the endpoint.
+
+Token-gated APIs: one `Depends` on the app (or router) that reads `Header(alias="Api-Token")` and
+compares it to `Settings().API_TOKEN`.
+
+## HTTP error boundary
+
+Register exception handlers on the app in `project.infrastructure.apps.api`. They are the single place
+that logs failures and maps exceptions to HTTP responses. Endpoint code contains no exception catches,
+error-result inspection, status selection, or `HTTPException` translation.
+
+FastAPI route, dependency, and validation failures may still raise framework exceptions. Keep
+their response shape centralized by registering handlers for `fastapi.HTTPException` and
+`RequestValidationError` on the app. Error responses return stable error codes and safe messages
+only — never stack traces, internal file paths, credentials, or raw upstream bodies.
+
+| Raised | HTTP |
+|---|---|
+| `NotFoundError` | 404 |
+| `AuthError` | 401 |
+| `ExternalApiError` | 500 (or 502/503 when differentiating upstream failures) |
+| `RequestValidationError` | 422 |
+| `HTTPException` | as raised |
+| other `Exception` | 500, generic body (no internals) |
+
+## Client disconnect
+
+Finish authentication, validation and short database writes before cancellable I/O.
+Close the database session before an external call or stream. Open a fresh transaction
+for final writes. See `python-db-sessions/python-db-sessions.mdc`.
+
+- **Non-streaming response.** For expensive cancellable work, use the optional
+  `python-fastapi/DISCONNECT.md` template in `project/infrastructure/utils/disconnect.py`.
+  Call `cancel_on_disconnect(request, start)` only after consuming the request body.
+  Give the helper exclusive access to ASGI receive. Avoid global disconnect middleware.
+  Classify `ClientDisconnect` separately from application errors at the HTTP boundary.
+- **Streaming response.** Complete setup that can raise `AppError` before returning the response.
+  Let the response implementation own disconnect detection. For SSE, configure
+  `sse-starlette` with a finite `send_timeout`. Never poll `receive()` or
+  `request.is_disconnected()` concurrently. Close nested generators with `contextlib.aclosing`.
+  Track normal completion separately from cancellation and early generator closure.
+  A final yield alone does not prove delivery.
+
+Re-raise `asyncio.CancelledError`. Release resources in `finally` even if the generator
+closes without cancellation. Shield asynchronous cleanup with `anyio.CancelScope(shield=True)`
+and bound its duration.
+
+For best-effort side I/O, use a managed background task: keep a strong reference,
+observe failures, and drain/cancel it at shutdown. Bare `asyncio.create_task(...)`
+is not durable delivery. Required audit events, payments and commits must be awaited
+or recorded in a durable queue/outbox before acknowledging success.
+
+## Input limits, file boundaries, and quotas
+
+- **Streaming upload & manifest bounds:** enforce an explicit byte cap from `Settings()` while
+  reading request streams (`request.stream()` / chunked reads) — do not trust `Content-Length`
+  alone or buffer unbounded request bodies in memory. Validate manifest item counts, total sizes,
+  and content digests (`SHA-256`) before accepting or unpacking artifacts.
+- **Safe local file access (POSIX, TOCTOU-safe):** validate relative paths lexically before
+  opening (reject absolute paths and `..` segments without relying on a pre-open `Path.resolve()`),
+  open first with `fd = os.open(rel_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)`
+  (for nested subdirectories, traverse segment by segment via `dir_fd` or use Linux
+  `openat2`/`RESOLVE_BENEATH` so intermediate symlinks cannot escape), and then verify
+  `stat.S_ISREG(os.fstat(fd).st_mode)` on the open file descriptor.
+- **Idempotency & quota reservation:** enforce idempotency on `(idempotency_key, request_hash)`
+  (returning `409` on payload mismatch) and reserve quotas, credits, or concurrency slots
+  atomically in the database (`python-db-sessions/python-db-sessions.mdc`) before starting
+  expensive external I/O, releasing or reconciling on failure.
+
+## Prometheus
+
+When `python-monitoring/python-monitoring.mdc` is installed, register `fastapi_tracking_middleware` and `GET /prometheus`
+via `fastapi_endpoint_for_prometheus`. Follow that harness; do not hand-roll a scrape endpoint.

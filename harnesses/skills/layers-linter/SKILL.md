@@ -1,6 +1,6 @@
 ---
 name: layers-linter
-description: Enforces Python layered architecture with the layers-linter CLI (LA001/LA002/LA020). Authors or updates layers.toml, runs the linter, and fixes illegal imports between layers or restricted libraries. Use when adding architecture linting, editing layers.toml, changing cross-layer imports, or when the user mentions layers-linter, la-linter, clean architecture layers, or forbidden library usage.
+description: MUST USE for editing layers.toml, changing cross-layer imports, or handling clean architecture layers, or forbidden library usage. Enforces Python layered architecture with the layers-linter CLI and fixes illegal imports or restricted libraries.
 ---
 
 # layers-linter
@@ -14,8 +14,8 @@ Parses Python AST, builds an import graph, and checks it against `layers.toml`: 
 
 ```bash
 uvx layers-linter --help
-# or: pip install layers-linter / uv tool install layers-linter
-# Flake8 plugin: pip install 'layers-linter[flake8]'
+# or: uv add --dev layers-linter
+# Flake8 plugin: uv add --dev 'layers-linter[flake8]'
 ```
 
 Entry points: `layers-linter` and `la-linter` (same CLI).
@@ -47,16 +47,21 @@ Exit code is the number of problems; messages go to stderr:
 ```text
 mypackage/presentation/api.py:12: Invalid layer dependency: 'presentation' -> 'infrastructure'
 mypackage/utils/helpers.py: Module 'mypackage.utils.helpers' does not belong to any layer
-mypackage/domain/service.py:3: Layers [domain] cannot use restricted library 'sqlalchemy'
+mypackage/components/orders/entities.py:3: Layers [domain] cannot use restricted library 'sqlalchemy'
 ```
 
 ## Workflow
 
+Use the configured tool version when installed. Limit fixes to the task scope; report
+pre-existing findings separately. Preserve public APIs, protocol method names and runtime
+behavior; a linter finding alone does not authorize a breaking rename or architectural rewrite.
+Existing approval covers the same installation/configuration action; ask only for new scope.
+
 1. Read existing `layers.toml` if present. Match its layer names; do not invent a parallel `domains/` scheme.
 2. If introducing the linter: copy sibling `layers.toml` to the repository root
-   (substitute `project` if the package name differs), **ask before writing**.
+   (substitute `project` if the package name differs), apply the approved install plan; ask only about unresolved conflicts.
 3. Run the CLI on the package directory.
-4. Fix every finding (see below). Prefer moving the import or depending on an interface over widening `depends_on` / `allowed_in`.
+4. Fix task-related findings (see below). Prefer moving the import or depending on an interface over widening `depends_on` / `allowed_in`.
 5. Widen the allowlists only with explicit user approval.
 6. Overlapping `contains_modules` raises `ValueError` (not an LA code). Narrow patterns or use per-layer `exclude_modules` until each module is in exactly one layer.
 7. Done when the CLI exits 0 (or the remaining findings are approved exceptions in config).
@@ -64,8 +69,9 @@ mypackage/domain/service.py:3: Layers [domain] cannot use restricted library 'sq
 ## `layers.toml`
 
 Canonical template: sibling `layers.toml` (`project/` + `components/`, matching
-`python-structure`). Copy to the repository root; substitute the package name if
-needed. Do not keep a parallel `domains/` layout.
+`python-architecture`). Copy to the repository root; substitute the package name if
+needed. Template layers: `libs`, `adapters`, `repositories`, `domain` (entities and pure domain functions),
+`usecases`, `dicontainer`, `admin`, `presentation`.
 
 ### Layers
 

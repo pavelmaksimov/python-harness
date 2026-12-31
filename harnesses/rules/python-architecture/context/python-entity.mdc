@@ -1,0 +1,120 @@
+---
+description: MUST USE for writing or reviewing entities.py — rich domain Entities, invariants, domain functions, and the Entity / Use Case / Repository boundary
+globs:
+  - "**/entities.py"
+alwaysApply: false
+---
+
+# Entity domain model
+
+Business logic lives on Entities, not in Service classes. `entities.py` holds the
+component's domain Entities and pure domain functions; `use_cases.py` holds I/O and
+application policy. There is no Service layer and no `service.py`.
+
+An Entity that only holds fields is a misplaced rule, not a design: see
+[An Entity is never a field bag](#an-entity-is-never-a-field-bag).
+
+## Entity
+
+An Entity:
+
+1. Is identified by a stable domain identity, not by equality of all attributes.
+2. Holds state and protects its invariants at construction and on every public mutation.
+3. Exposes intention-revealing methods: `order.cancel()`, `subscription.renew()`.
+4. Never opens a session or transaction and never calls a Repository, `Container()`,
+   HTTP, Kafka, Redis, or the filesystem.
+5. Never accepts ORM models, framework request/response objects, or a persistence
+   session as arguments.
+6. May own child Entities; change them only through the owning Entity's methods.
+   Do not create separate `Aggregate` / `AggregateRoot` classes.
+
+## An Entity is never a field bag
+
+A dataclass with fields and no method is a DTO. It means every rule that should have
+been on the Entity is still sitting in a use case, an endpoint, or an adapter. Before
+creating `entities.py`, list the decisions that follow from the Entity's own fields
+and write each one as a method:
+
+- state predicates — `member.is_owner()`, `client.is_active()`;
+- allowed changes — `connection.can_transition_to(status)`;
+- capability checks — `connection.has_capability(capability)`;
+- value validation that raises a domain error — `workspace.renamed_to(name)`.
+
+If the component genuinely has no such rule, do not create `entities.py`: a read-only
+projection that only carries data across a transport boundary is a Pydantic schema in
+`schemas.py`.
+
+The mirror check runs over the whole component: a comparison of Entity fields in
+`use_cases.py`, `endpoints.py`, or an adapter re-derives a fact the Entity could
+answer. Application policy that combines the Entity's answer with external facts — a
+loaded permission, a found row, the caller's session — stays in the use case; the
+answer itself does not.
+
+Starting Python semantics for a mutable Entity:
+
+```python
+@dataclass(eq=False, slots=True)
+class Order:
+    id: OrderIdT
+    status: OrderStatus
+
+    __hash__ = None
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Order) and self.id == other.id
+
+    def cancel(self) -> None:
+        if self.status is not OrderStatus.NEW:
+            raise OrderCannotBeCancelled(self.id)
+        self.status = OrderStatus.CANCELLED
+```
+
+- Do not use `@dataclass(eq=True)` for an Entity: that is field equality, not identity.
+- A mutable Entity stays unhashable.
+- Value objects may use value equality and `frozen=True`.
+- Do not add a universal `Entity` base class.
+
+## Use Case
+
+From the Entity side: a Use Case loads Entities through Repositories, calls their
+methods, saves the resulting state, and never holds an invariant that naturally
+belongs to one Entity. Its authoring contract — thin, readable orchestration with
+the implementation delegated to the called objects — is
+[`python-usecase.mdc`](python-usecase.mdc).
+
+## Domain functions
+
+A pure domain rule with no natural single owner is a named module-level function in
+`entities.py` or the component's domain module:
+
+```python
+def calculate_price(order: Order, customer: Customer) -> Money:
+    ...
+```
+
+A module-level function whose first argument is an Entity and whose body reads only
+that Entity's fields is a method that lost its receiver. Make it a method. Reserve
+module functions for rules that genuinely combine two or more domain values.
+
+It is stateless, works only on domain values, and performs no I/O. When loading,
+saving, a transaction, or an external client is needed, it is a Use Case, not a
+domain function. Do not create a `*Service` class for it.
+
+## Boundaries
+
+- `entities.py` imports the standard library, shared domain types from `project/datatypes.py`,
+  component domain types, enums, exceptions, and pure domain helpers allowed by `layers.toml`. Framework, `Container`, and
+  infrastructure imports are forbidden — the `domain` layer in `layers.toml`
+  (`layers-linter`) enforces it.
+- Never give an Entity a repository, a session, or `Container()`. It inverts the layer
+  dependency (`repositories` already depends on `domain`), turns a value into a
+  session-bound object, and pushes a live database handle across the application
+  boundary Entities exist to keep clean. Loading belongs to the Use Case; the Entity
+  receives values.
+- The Repository owns ORM ↔ Entity mapping and returns Entities from its own read and
+  write methods — `get_entity`, `get_entity_or_none`, `all_entities`, `create_entity`,
+  `update_fields_and_save_entity` — so the caller has nothing left to map. Its
+  annotations name the Entity, and the ORM object never crosses the repository boundary
+  (see `python-sqlalchemy/python-sqlalchemy.mdc`). `to_entity` stays inside the
+  repository as its private mapper; a Use Case that calls it is calling a method the
+  repository should have offered instead.

@@ -1,0 +1,75 @@
+---
+description: MUST USE for navigating Python repositories and verifying and handing off completed changes.
+alwaysApply: true
+---
+
+# Python repository workflow
+
+Before researching the repository or analyzing its code, architecture, or project structure:
+
+1. Identify the actual package root from project configuration; `project/` is a template default.
+2. Read its container, when present, and list Python modules in the relevant package.
+   Exclude virtual environments, generated/vendor trees, and paths restricted by the user.
+
+Use the container and module list as the navigation map for subsequent targeted reading. If
+`project/container.py` is absent, note that and continue from the module list.
+
+## Isolated worktrees and contract discipline
+
+- **Isolate changes in a worktree:** when parallel sessions or repository rules require isolation,
+  create a dedicated `git worktree` on a task branch from the current base instead of editing a
+  shared primary checkout directly. Run verification inside that worktree, and avoid irreversible
+  git actions (`reset --hard`, `clean -fd`, force-push, deleting branches with uncommitted work)
+  without explicit approval.
+- **Protect published contracts:** do not break published HTTP routes, response schemas, status
+  codes, event payloads, or persisted formats as a side effect of an unrelated task. When
+  implementing a specification or ADR, cover each verifiable behavior requirement with an explicit
+  functional test.
+
+## Post-task verification
+
+Run what gives you feedback on the code you wrote:
+
+1. The applicable formatters and linters over the change. When
+   `nocomment-linter` is installed, run its safe autofix on production package
+   roots only, and rerun the affected formatter once if the autofix changes files.
+2. Relevant tests, then the modular suite for behavior changes.
+3. When `python-coverage` is installed and Python code changed, use its active
+   gate mode in the test run; do not run the same suite twice for coverage.
+
+Use subagents only when available and permitted; otherwise run the tests directly.
+Parallelize independent runs only when they do not share mutable resources.
+Fix task-related failures and rerun affected tests. Report pre-existing failures
+and unavailable checks explicitly; never call an unrun or failing check green.
+Do not install missing tools or start live infrastructure solely to satisfy this list
+unless that action is already in scope.
+
+## Reusable solutions
+
+If you did not know how to complete a task and had to research the solution, preserve the
+result when the task is typical and likely to recur:
+
+1. Write the reusable procedure in an existing relevant document or a focused Markdown file.
+2. Add a link to that document in the root `AGENTS.md` so the next agent can find it directly.
+
+Do not add documentation for one-off or project-irrelevant discoveries.
+
+## Recall past changes
+
+Commit subjects follow the Conventional Commits format, so the log doubles as a compact
+change history. When you need to recall what changed or which area a past task touched,
+scan `git log --oneline` first: the type and scope in the subjects map the change. For the
+details of a notable change, read `CHANGELOG.md` when the repository keeps one.
+
+## Propose Conventional Commit after the task
+
+When a task is done and it produced (or will produce) changes in the repository,
+end the reply with a proposed commit message. Do **not** create the commit unless
+the user explicitly asks.
+
+## Optional changelog handoff
+
+When the `keep-a-changelog` skill is installed, use it after each task with a notable user- or
+contributor-facing change. Record the completed change before the final response. If the task
+refines work already represented by the current unreleased or same-date entry, update that
+entry to describe the final result instead of adding a duplicate.

@@ -1,0 +1,43 @@
+---
+description: MUST USE for adding bounded retries to transient, independently repeatable I/O.
+globs: "**/libs/retry.py"
+alwaysApply: false
+---
+
+# Retries
+
+Use `retry_on_exception` / `retry_unless_exception` from `project/libs/retry.py` for transient
+I/O (HTTP, DB, Redis). Copy the catalog `python-libs/RETRY.md` template if that module is missing. Both wrappers
+cover sync and async via `iscoroutinefunction`. Do not add tenacity, backoff, or other
+retry packages when this helper exists.
+
+`timeout_with_retry` (`python-telegram`) is bot UX (tell the user, retry on timeout). Do not
+use it for adapter I/O.
+
+```python
+@retry_on_exception((ExternalHTTPConnectionError, ServerError), max_attempts=3, backoff=2)
+async def fetch_item(self, item_id: str) -> dict:
+    ...
+
+@retry_unless_exception((NotFoundError, AuthError, ClientError), max_attempts=3, backoff=2)
+async def cache_get(self, key: str) -> bytes:
+    ...
+```
+
+Prefer `retry_on_exception` with an explicit transient-error allowlist.
+Use `retry_unless_exception` only when retrying unknown exceptions is deliberate and safe;
+it can otherwise repeat programming errors and non-idempotent side effects. Do not retry `AppError` types that are not transient
+(`NotFoundError`, `AuthError`, 4xx `ClientError`) unless the caller lists them.
+A subclass may also inherit the library exception so the decorator can still match it
+(`python-architecture/python-exceptions.mdc`).
+
+The helper logs a warning per retry and an error on final failure (`python-tooling/python-tooling.mdc`;
+no `extra=`). Callers do not log the same failure again.
+
+## When not to retry
+
+Retry only transient failures of idempotent operations, with a bounded `max_attempts`.
+Do not wrap permanent failures — invalid input, permission errors, business-rule
+violations: a retry cannot fix them and only multiplies load on the failing dependency.
+When an operation is not idempotent, make it idempotent before retrying, or accept
+single-attempt semantics.

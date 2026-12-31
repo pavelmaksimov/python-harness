@@ -1,0 +1,131 @@
+---
+description: MUST USE for placing Python modules or changing domain, use-case and infrastructure boundaries.
+alwaysApply: true
+---
+
+# Layer boundaries
+
+These are defaults for the selected backend stack. Follow explicit target-project
+contracts; do not migrate existing public APIs or architecture as a side effect
+of a small task. Before editing settings, logging or general runtime helpers, read
+the corresponding sibling `python-settings.mdc`, `python-logging.mdc` or
+`python-development-rules.mdc`. Before adding tests, read the installed
+`python-tests/python-tests.mdc` if present.
+
+Lower layers do not import higher ones. Domain modules do not import adapters or frameworks;
+annotate expected collaborators with `Protocol` in `interfaces.py`.
+
+- **Container** — `LazyInit(Services)`; take dependencies with `Container().…` inside methods.
+- **Use case** — I/O entry (HTTP, CLI, bot, job). Loads Entities through repositories, calls
+  their methods, and saves the result; owns transactions and application policy. No persistence
+  client or query language. Other components do not call use cases. Keep it short; names are
+  business verbs. Input checks live here; shared check functions go in `validation.py`.
+  See [`python-usecase.mdc`](python-usecase.mdc).
+- **Entity** — rich domain object: identity, state, invariants, natural behavior. Every
+  rule computable from its own fields is a method on it; an Entity with fields and no
+  method is a misplaced rule, not a design. Pure rules without a natural owner are named
+  module-level domain functions; no Service classes.
+  See [`python-entity.mdc`](python-entity.mdc).
+- **Repository** — the only data-access type; stateless. Maps ORM models ↔ Entities.
+  Inherit from `project.base` when a shared base exists. Add one only when it has a real consumer.
+- **Adapter** — facade over an external system; errors and API quirks stay here so tests can stub it.
+
+## Replaceable collaborators
+
+Prefer composition for shared behavior. Use inheritance for substitutable types and framework contracts.
+Define a small Protocol when the caller needs independent implementations.
+For example, a job runner can depend on `JobStore.get(job_id: JobIdT) -> Job`.
+An in-memory store and a database repository must agree on missing jobs and state changes.
+Run the same contract tests against both. Verify locking and transaction behavior against the database separately.
+
+## Domain types, Tiny types
+
+Follow the `domain-types-linter` skill for
+business-logic annotations. It owns the allowed and forbidden types, scan scope, error codes, and
+fixes. Domain types live in `project/datatypes.py` (or the repository's existing types module):
+
+```python
+UserIdT = t.NewType("UserIdT", t.Annotated[int, "User ID"])
+```
+
+## Module structure
+
+Group modules by component (one domain per directory). Put new code in the matching layer;
+do not mix adapters with domain modules or use cases.
+Persistence clients stay in `adapters`; persistence models and repositories stay in their
+component modules.
+
+```text
+project/
+  infrastructure/apps/api.py          FastAPI app, router registration
+  infrastructure/apps/bot.py          Telegram bot, handler registration
+  infrastructure/apps/main.py         production entry
+  infrastructure/adapters/            external systems (HTTP, DB, cache, queues)
+  infrastructure/base/                shared infrastructure helpers
+    http_client.py                    outbound HTTP helper
+    telegram.py                       Telegram decorators
+  infrastructure/utils/               other framework helpers, not domain
+  base/                               shared modules used by every domain component
+    models.py                         shared persistence model bases (when needed)
+    schemas.py                        Pydantic envelopes (`ApiResponseSchema[T]`)
+    repositories.py                   shared repository base (when the repo needs one)
+    handlers.py                       shared Telegram handlers (when the repo has a bot)
+  components/{name}/
+    endpoints.py                      HTTP handlers
+    handlers.py                       bot I/O
+    use_cases.py                      orchestration
+    entities.py                       domain Entities: identity, invariants, behavior
+                                      (a field-only DTO belongs in schemas.py)
+    repositories.py                   all data access
+    models.py                         persistence models, ORM models
+    schemas.py                        DTO objects, API body/response schemas, Pydantic models
+    enums.py                          closed value sets
+    exceptions.py                     component errors
+    interfaces.py                     Protocol stubs for adapters
+    validation.py                     input-check helpers used by use cases
+    cli.py                            CLI
+    ai/{agent}/agent.py               prompts, tools, schemas, exceptions
+    ai/{agent}/prompts.py
+    ai/{agent}/tools.py
+    ai/{agent}/schemas.py             DTO objects
+    ai/{agent}/exceptions.py
+  libs/                               reusable, no domain, no infrastructure
+  exceptions.py                       AppError - base exceptions
+  datatypes.py                        Domain types, tiny types
+  logger.py
+  settings.py
+  container.py
+tests/
+  conftest.py
+  factories.py
+  test_modules/                       modular tests (mocks)
+  test_e2e/                           end-to-end tests (live deps)
+```
+
+## Shared modules (`base`)
+
+Put cross-component generics in `project/base/`. Domain components subclass or reuse
+them; do not copy shared model bases, repository helpers, or the HTTP envelope into each
+`components/{name}/`.
+Keep feature-specific code in the domain component.
+
+| File | When | Copy if missing |
+|---|---|---|
+| `models.py` | persistence model base | install the selected persistence rule |
+| `schemas.py` | FastAPI envelope | sibling `BASE_SCHEMAS.md` → `project/base/schemas.py` (`python-fastapi`) |
+| `repositories.py` | shared repository base | install the selected persistence rule |
+| `handlers.py` | Telegram bot | shared handlers only (`python-telegram`); register from `apps/bot.py` |
+
+Infrastructure-wide helpers live in `project/infrastructure/base/`.
+
+## Adapters
+
+New external system → new module under `infrastructure/adapters/`. Raise `AppError` subclasses
+(`python-exceptions.mdc`). Outbound HTTP APIs subclass or compose the selected `AsyncApi` / `SyncApi`
+from `python-base-client` (`project/infrastructure/base/http_client.py`; render the selected catalog `python-libs/ASYNC_CLIENT.md` or `python-libs/SYNC_CLIENT.md` template if missing). `layers.toml`: `http_client` is adapters, not
+presentation. Tests stub the adapter through `Container.local(...)` (`python-tests`).
+
+If `layers.toml` is missing, copy the `layers-linter` skill template to the
+repository root (substitute the package name if it is not `project`). Keep it in
+sync when adding modules. Pair with `layers-linter` and `domain-types-linter`;
+running them over a change is the review stage's check.

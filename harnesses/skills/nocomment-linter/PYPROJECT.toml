@@ -1,0 +1,3 @@
+[tool.nocomment-linter]
+check-docstrings = true
+exclude = ["tests/**"]

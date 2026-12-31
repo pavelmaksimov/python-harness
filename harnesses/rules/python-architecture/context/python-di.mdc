@@ -1,0 +1,76 @@
+---
+description: MUST USE for registering or resolving dependencies and isolating Container overrides in tests.
+alwaysApply: true
+---
+
+# LazyInit, Container
+
+Do not keep service instances in module globals. Create them lazily at first use.
+
+`Container = LazyInit(Services)` lives in `project/container.py`.
+Implementation: `project/libs/structures.py`.
+If those types are missing, copy sibling `STRUCTURES.md` into `project/libs/structures.py`
+before introducing new singletons.
+
+Env config is `Settings = LazyInit(SettingsValidator)` in `project/settings.py` — see `python-settings.mdc`.
+
+## Call through the proxy
+
+```python
+Container().job_store   # access dependencies through the proxy
+```
+
+Call a dependency inline when it is used once:
+
+```python
+user = await Container().user_repository.get_by_id(user_id)
+```
+
+Introduce a local dependency variable only when the same dependency is used more than once.
+Keep `Container()` at the **point of use** rather than binding the proxy or storing it on `self`.
+Take infrastructure clients from `Container()` instead of constructing them inside a use case.
+Entities and domain functions never call `Container()` — dependencies reach them as method
+arguments from the Use Case.
+Request schemas and other value objects may be created locally.
+
+```python
+class AskUseCase:
+    async def ask(self, user_id: int, question: str) -> str:
+        user = await Container().repo.get(user_id)
+        return await Container().chat.create_answer(user, question)
+```
+
+```python
+class Services:
+    def __init__(self, **overrides):
+        self.__dict__.update(overrides)
+
+    repo = LazyService("project.components.repo:Repository")
+    chat = LazyService("project.components.chat:ChatService")
+
+Container = LazyInit(Services)
+```
+
+`LazyService` accepts `module.path:ClassName` (import on first access, no cycles) or a factory
+`lambda services: …`. One default `Services` instance per process; local overrides create context-specific instances.
+Initialization is not thread-safe; initialize before concurrent thread access. Close owned
+clients at shutdown before resetting; `reset()` only drops the reference.
+
+A client that is **not** in the container may use `@functools.cache` on a factory function.
+Components still prefer `Container`.
+
+```python
+from functools import cache
+
+@cache
+def weather_client() -> WeatherClient:
+    return WeatherClient(api_key=Settings().WEATHER_API_KEY.get_secret_value())
+```
+
+## Tests
+
+- `Container.local(**kwargs)` — `ContextVar`, current context (also propagated by `asyncio.to_thread`).
+- `Container.override(**kwargs)` — process singleton, for workers that do not propagate context.
+  It affects concurrent callers too; use only in serialized tests.
+- `Container.reset()` between tests (autouse fixture).
+- `with Container.local(repo=FakeRepo()):` — no `unittest.mock.patch`.

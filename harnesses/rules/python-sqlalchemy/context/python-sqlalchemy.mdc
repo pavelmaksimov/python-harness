@@ -1,0 +1,74 @@
+---
+description: MUST USE for defining ORM models and repositories, mapping entities and avoiding N+1 queries.
+globs:
+  - "**/models.py"
+  - "**/repositories.py"
+alwaysApply: false
+---
+
+# SQLAlchemy ORM
+
+Use SQLAlchemy 2.0 `Mapped` / `mapped_column`. JSON columns use Postgres `JSONB`.
+
+If shared ORM bases are missing, copy sibling `BASE_MODELS.md` to
+`project/base/models.py`. If multiple repositories share model lookup behavior, copy
+`BASE_REPOSITORIES.md` to `project/base/repositories.py`. Do not add a generic
+repository for one consumer.
+
+Session lifecycle, transactions, engine construction, DSN settings, and `DATABASE.md` belong to
+`python-db-sessions/python-db-sessions.mdc`. ORM repositories use `Container().database.session()` / `transaction()`;
+they do not create a private engine or sessionmaker.
+
+If the repo already has Alembic, follow `python-alembic/python-alembic.mdc`: review a revision after schema-affecting model
+changes and validate it on an isolated database before an authorized deployment. Do not add a migrator to a repo that creates tables from metadata only
+(`create_all` / `create_all_tables`).
+
+Models inherit `Base` / `TimeMixin` from `project.base.models`.
+Foreign keys set `ondelete` when cascade/restrict matters. Identity and other entity keys use
+domain types from `project/datatypes.py`, not bare `int` / `str`. Primary keys: `BigInteger`,
+passed explicitly — a domain `NewType` over `int` resolves to `Integer`, and over
+`Annotated[...]` fails to resolve at all, so `Mapped[UserIdT]` alone never yields `BigInteger`.
+Alternatively register your id NewTypes once in `Base.type_annotation_map`
+(`{UserIdT: BigInteger}`).
+Postgres enums: `class Role(str, enum.Enum)` + `mapped_column(Enum(Role, name="role_enum"))`.
+Many-to-many relationships normally use an association table with foreign keys and a
+unique pair. Use `ARRAY` for an actual collection-valued attribute only when relational
+integrity and join semantics are not required; preserve existing schema contracts.
+Index columns used for filter, sort, or FK lookup.
+Application rules stay in Python — no new triggers or stored procedures.
+
+A new model also gets a `SQLAlchemyFactory` in `tests/factories.py` (`python-polyfactory/python-polyfactory.mdc`).
+Follow existing `__tablename__` style in the repo.
+
+Entities and use cases never import SQLAlchemy or write SQL. ORM models, repositories,
+the database adapter, migrations, and the selected admin integration may use SQLAlchemy.
+Repositories own the ORM ↔ Entity mapping (`python-architecture/python-entity.mdc`); a
+SQLAlchemy object never crosses the repository boundary: a Use Case never receives an ORM
+row, so it has nothing to map. Make the repository hand back Entities from its own read
+and write methods rather than expose a mapper the caller has to invoke. The domain name
+belongs to the Entity (`Order` in `entities.py`); the persistence type takes the `ORM`
+suffix (`OrderORM` in `models.py`):
+
+```python
+class OrderRepository(ORMRepository[OrderORM, Order]):
+    _model = OrderORM
+
+    @classmethod
+    def to_entity(cls, row: OrderORM) -> Order:
+        return Order(id=OrderIdT(row.id), status=OrderStatus(row.status))
+```
+
+`to_entity` is the repository's private mapper: nothing outside `repositories.py` calls it.
+Callers use the Entity-returning reads and writes — `get_entity`, `get_entity_or_none`,
+`all_entities`, `create_entity`, `update_fields_and_save_entity` — whose annotations name
+the Entity, not the row. A repository with custom queries keeps its row-returning method
+for the callers that need the row and adds an entity-returning variant next to it. A
+`to_entity(...)` call in a Use Case means the entity-returning variant is missing: add it
+and call that instead.
+
+Design repository queries to avoid N+1 access: do not query or lazy-load related data inside
+loops. Fetch related rows with a set-based query or explicit eager loading (`selectinload` /
+`joinedload`), and account for the total query count on list operations.
+
+Tests build ORM rows with `python-polyfactory/python-polyfactory.mdc`. Persisted tests additionally install
+`python-db-sessions/python-db-sessions.mdc` and use its Testcontainers transaction fixture from `python-tests/python-tests.mdc`.

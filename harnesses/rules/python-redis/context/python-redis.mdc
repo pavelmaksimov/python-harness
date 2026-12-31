@@ -1,0 +1,78 @@
+---
+description: MUST USE for implementing Redis or Valkey cache repositories, keys, TTLs, failure modes, and client lifecycle.
+globs:
+  - "**/adapters/acache.py"
+  - "**/adapters/cache.py"
+  - "**/repositories.py"
+alwaysApply: false
+---
+
+# Redis / Valkey cache adapter
+
+Runtime: `redis.asyncio` (or `valkey.asyncio` on Redis-compatible Valkey deployments), orjson.
+
+When the cache client needs a level different from root, add `REDIS_LOG_LEVEL` (or `VALKEY_LOG_LEVEL`)
+to `SettingsValidator` and configure its logger with it (`python-architecture/python-development-rules.mdc`).
+
+One adapter module owns the client. If it is missing, copy the adapter section from sibling
+`CACHE.md` into `project/infrastructure/adapters/acache.py`. Merge its base repository section
+into `project/base/repositories.py` and its Settings contract into `settings.py`.
+
+| Need | Call |
+|---|---|
+| Read | `await cls.get_client().get(key)` |
+| Write / delete | `async with redis_atransaction() as tr` |
+| Isolated write (do not join the open pipeline) | `isolated_redis_atransaction()` |
+| After host / Settings override | `redis_client.cache_clear()` |
+
+`redis_atransaction()` reuses the `ContextVar` pipeline or opens one and `execute()`s on exit.
+Do not call `pipe.execute()` by hand inside these helpers.
+
+Connect with `Settings().REDIS_HOST` / `REDIS_PORT` (and `REDIS_DB` on standalone servers; omit
+logical DB selection on Cluster / Valkey setups that namespace exclusively by key prefix).
+If the product can run without the cache, skip cache when `redis_is_configured()` is false;
+do not fail at import.
+
+Entities and use cases never import `redis` or `valkey` — only cache repositories do.
+
+Every key starts with the non-empty `Constants.REDIS_KEY_PREFIX`. Keep that global prefix free of
+cluster hash tags (`{...}`) — a static hash tag in the prefix hashes 100% of the service's keys to
+a single Cluster slot. When multi-key pipelines must land on one Cluster slot, put the hash tag on
+the partitioning/entity key inside `key_template` (for example `key_template = "tenant:{{{}}}:item:{}"`).
+Keep `key_template` domain-specific and build the complete key through `CacheRepository.key()`;
+use `Constants.REDIS_KEY_PREFIX` for keys outside cache repositories. One service owns its prefix —
+services share contracts, not raw cache keys.
+
+## Cache boundaries, TTL, and failure modes
+
+- **Not a source of truth:** store only derived, recomputable, or explicitly ephemeral state
+  (read-through projections, short-lived tickets, rate/replay windows). Durable domain records
+  belong in the primary database.
+- **Explicit TTL on every write:** every cache repository declares a positive `ttl` and passes
+  `ex=cls.ttl` on writes so keys cannot accumulate without bound.
+- **Explicit fail-open vs fail-closed:** decide per use case instead of silently swallowing errors.
+  Performance read-through caches fail open (log via `logger.exception` and fall back to the
+  source of truth). Security gates, replay guards, rate limits, and single-use tickets fail closed
+  (reject the operation when the cache is unreachable).
+
+## CacheRepository
+
+The base `CacheRepository` always lives in `project/base/repositories.py`.
+Subclasses live in `project/components/{name}/repositories.py`, import that base, and end in
+`CacheRepository`. The cache adapter contains only the client and transaction lifecycle.
+
+| Attribute | Type | Rule |
+|---|---|---|
+| `key_template` | `ClassVar[str]` | Unprefixed domain template containing `{}` for the id (`"item:{}"`) |
+| `ttl` | `ClassVar[timedelta]` | Positive entry lifetime |
+| `get_client` | static factory | Already `redis_client`; call `cls.get_client()` |
+
+Pass every repository key as `cls.key(...)`; this produces
+`{Constants.REDIS_KEY_PREFIX}:{key_template}`.
+
+Keys use domain types from `project/datatypes.py`. Values are Pydantic schemas.
+Serialize with `orjson.dumps(data.model_dump(exclude_unset=True))`; load with
+`orjson.loads` then the schema. `save` / `delete` go through `redis_atransaction()`;
+`get` returns the schema or `None`.
+
+Tests: Testcontainers Redis or Valkey, `flushdb` per test (fixtures in `CACHE.md`).

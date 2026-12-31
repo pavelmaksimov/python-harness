@@ -5,3 +5,12 @@ __pycache__/
 .venv/
 TODO.md
 .omo
+memory/.tmp
+memory/workflow
+evals/history
+AGENTS.override.md
+
+# agent/runtime service files — never commit
+.pi/
+.tmp/
+.multica/

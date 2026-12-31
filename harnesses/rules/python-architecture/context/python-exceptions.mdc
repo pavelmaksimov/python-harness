@@ -1,0 +1,59 @@
+---
+description: MUST USE for application exceptions — AppError hierarchy, ownership, and HTTP boundary
+alwaysApply: true
+---
+
+# Exceptions
+
+Application errors subclass `AppError` from `project/exceptions.py`. If that type is missing, add it:
+
+```python
+class AppError(Exception):
+    pass
+```
+
+Domain and adapter errors use `AppError`. A reusable framework-independent helper may
+define its own exception; translate it into the appropriate `AppError` at its application caller.
+
+## Where
+
+| Kind | Place |
+|---|---|
+| `AppError` and errors shared by several components | `project/exceptions.py` |
+| Errors of one component | `project/components/{name}/exceptions.py` |
+| Errors of one agent | `project/components/{name}/ai/{agent}/exceptions.py` |
+
+A subclass may live next to the module that raises it when nothing else imports it.
+
+Shared kinds — add when first needed:
+
+| Kind | Use |
+|---|---|
+| `NotFoundError` | Missing entity |
+| `AuthError` | Failed authentication / authorization |
+| `ExternalApiError` | Failed call to an external HTTP API |
+| `ServerError` / `ClientError` | 5xx / 4xx from that API (`ExternalApiError` subclasses) |
+| `ExternalHTTPConnectionError` | Transport / timeout talking to that API |
+
+Carry safe identity on the instance (`object_name`, `id`, template `url`). `__str__` is the
+human message; `__repr__` is for logs. Never store raw credentials, authorization headers,
+secret URL paths/queries, or unscrubbed third-party response bodies (which may echo keys back)
+on exception attributes or in `__str__` / `__repr__`.
+
+```python
+class NotFoundError(AppError):
+    def __init__(self, object_name: str, id: object) -> None:
+        self.object_name = object_name
+        self.id = id
+
+    def __str__(self) -> str:
+        return f"{self.object_name}={self.id} not found"
+```
+
+## Adapters and HTTP
+
+Adapters catch library/API errors and raise an `AppError` subclass so domain code does not import third-party exception types. The subclass may also inherit the library type when a retry decorator must still match it (`python-retry`); do not retry `NotFoundError`, `AuthError`, or 4xx `ClientError` unless listed. Outbound HTTP adapters (`python-base-client`) map 4xx → `ClientError`, 5xx → `ServerError`, other HTTP failures → `ExternalApiError`, transport/timeout → `ExternalHTTPConnectionError`. When a third-party transport exception carries a credential in its URL or frame locals, suppress the original chain (`raise ... from None`) after capturing safe metadata (template URL, method, status).
+
+Domain, use cases, and adapters raise `AppError`; endpoints let it propagate unchanged.
+The FastAPI app logs and maps these types to HTTP responses (`python-fastapi`), returning
+stable error codes and safe messages without stack traces, internal paths, or raw upstream bodies.

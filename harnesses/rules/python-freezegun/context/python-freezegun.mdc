@@ -1,0 +1,63 @@
+---
+description: MUST USE for testing time-dependent behavior with a frozen clock, including async tests.
+globs:
+  - tests/**
+alwaysApply: false
+---
+
+# Frozen time
+
+Package: PyPI **`freezegun`** (`uv add --dev freezegun`). When a test depends on "now", freeze
+the clock. Do not `patch` `datetime`, `date`, or `time`. Production code still calls
+`datetime.now(timezone.utc)`; the test holds the clock.
+
+Pair with `python-tests/python-tests.mdc`. Freeze only tests that assert on a date, expiry, cutoff, or schedule.
+
+## Stopped UTC instant
+
+Put the instant in the test, not in a shared fixture. Default is a **stopped** clock
+(`tick=False`). Advance with `move_to` / `tick`, not `asyncio.sleep` and not `tick=True`.
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from freezegun import freeze_time
+
+def test_still_valid():
+    now = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    with freeze_time(now):
+        assert not is_expired(issued_at=now, ttl=timedelta(hours=24))
+
+@freeze_time("2012-01-14")
+def test_still_valid_decorated():
+    assert datetime.now(timezone.utc) == datetime(2012, 1, 14, tzinfo=timezone.utc)
+
+def test_expired_after_ttl():
+    now = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    with freeze_time(now) as frozen:
+        token = issue_token(ttl=timedelta(hours=24))
+        frozen.move_to(now + timedelta(hours=24, seconds=1))
+        assert token.expired
+```
+
+Both forms support a stopped instant. The decorator `@freeze_time("2024-06-01T12:00:00Z")` is fine when
+the clock never moves; prefer the context manager whenever the test jumps or ticks
+(`frozen.move_to`).
+
+## Async
+
+`async def` tests use the context manager with `real_asyncio=True` so `asyncio.sleep` and
+the event loop keep real monotonic time. The frozen clock still answers `datetime.now`.
+
+```python
+async def test_cutoff():
+    now = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    with freeze_time(now, real_asyncio=True):
+        ...
+```
+
+## Stay out of the way
+
+Compute "now" inside the function under test. Freeze does not rewrite default arguments (`def f(now=datetime.now(...))` stays at import time).
+
+Freeze only the test that needs a fixed instant. Depend on PyPI `freezegun`.

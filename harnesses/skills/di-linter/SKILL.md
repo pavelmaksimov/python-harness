@@ -1,6 +1,6 @@
 ---
 name: di-linter
-description: Detects Python dependency-injection anti-patterns with the di-linter CLI (DI001 in-process construction, DI002 patch in tests). Authors or updates di.toml, runs the linter, and injects project dependencies instead of constructing or patching them. Use when adding DI linting, editing di.toml, constructing project classes inside functions, writing tests with patch/monkeypatch, or when the user mentions di-linter, DI001, DI002, or dependency injection.
+description: MUST USE for configuring di-linter, diagnosing DI001/DI002 or reviewing dependency construction in projects that enable it.
 ---
 
 # di-linter
@@ -14,8 +14,8 @@ Finds project objects constructed or called inside functions instead of being in
 
 ```bash
 uvx di-linter --help
-# or: pip install di-linter / uv tool install di-linter
-# Flake8 plugin: pip install 'di-linter[flake8]'
+# or: uv add --dev di-linter
+# Flake8 plugin: uv add --dev 'di-linter[flake8]'
 ```
 
 Entry point: `di-linter`.
@@ -51,23 +51,28 @@ tests/test_modules/test_orders.py:8: Patch usage in tests: @patch('project.compo
 
 ## Workflow
 
+Use the configured tool version when installed. Limit fixes to the task scope; report
+pre-existing findings separately. Preserve public APIs, protocol method names and runtime
+behavior; a linter finding alone does not authorize a breaking rename or architectural rewrite.
+Existing approval covers the same installation/configuration action; ask only for new scope.
+
 1. Read existing `di.toml` if present. Keep its exclude patterns; do not invent a parallel scheme.
 2. If introducing the linter: copy sibling `di.toml` to the repository root
-   (substitute `project` if the package name differs), **ask before writing**.
+   (substitute `project` if the package name differs), apply the approved install plan; ask only about unresolved conflicts.
    Keep its exclude patterns; do not invent a parallel scheme. Patch companion
    rules that already pair other linters so they mention `di-linter`:
 
 ```text
-python-structure pairing:
+python-architecture pairing:
   Pair with `layers-linter` and `domain-types-linter`.
   → Pair with `layers-linter`, `di-linter`, and `domain-types-linter`.
-python-di Tests bullet (if that rule is present):
+`context/python-di.mdc` Tests bullet (inside `python-architecture`, if that rule file is present):
   Pair with `di-linter` (DI001 in-process construction, DI002 patch in tests).
 python-tests (if present), after the patch-linter pairing line (or the no-patch sentence):
   Pair with `di-linter` (DI002).
 ```
 3. Run the CLI on the package directory.
-4. Fix every finding (see below). Prefer injecting a parameter over excludes or `# di: skip`.
+4. Fix task-related findings (see below). Prefer injecting a parameter over excludes or `# di: skip`.
 5. Widen `exclude-objects` / `exclude-modules` or add `# di: skip` only with explicit user approval.
 6. Done when the CLI exits 0 (or the remaining findings are approved exceptions).
 
@@ -102,7 +107,7 @@ def test_process(fake_repository):
     process_data(fake_repository)
 ```
 
-Composition root (container, settings accessor, HTTP endpoints that wire the graph) may need excludes. Keep use cases and domain services strict.
+Composition root (container, settings accessor, HTTP endpoints that wire the graph) may need excludes. Keep use cases and entities strict.
 
 ```python
 repository = UserRepository()  # di: skip
@@ -113,9 +118,9 @@ repository = UserRepository()  # di: skip
 Optional. Search order: `--config-path`, else `./di.toml`, else `di.toml` next to the project root.
 
 Canonical template: sibling `di.toml` (`project/` + `components/`, matching
-`python-structure` and `python-di`). Copy to the repository root; substitute
-the package name if needed. Composition root is excluded; use cases and domain
-services stay strict.
+`python-architecture`, which carries `context/python-di.mdc`). Copy to the repository root; substitute
+the package name if needed. Composition root is excluded; use cases and
+entities stay strict.
 
 `exclude-objects` and `exclude-modules` use `fnmatch` (`*` wildcards), **case-insensitive**.
 

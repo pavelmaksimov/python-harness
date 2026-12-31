@@ -1,0 +1,48 @@
+---
+description: MUST USE for creating typed test data or factories — Polyfactory build, batch, fields, and ORM companions
+globs:
+  - tests/**
+alwaysApply: false
+---
+
+# Polyfactory
+
+Package: PyPI **`polyfactory`** (`uv add --dev polyfactory`). Pair with `python-tests/python-tests.mdc`.
+If `tests/factories.py` is missing, copy sibling `FACTORIES.md` into `tests/factories.py`
+(merge; do not overwrite without asking).
+When `python-sqlalchemy` and `python-db-sessions` are installed, read sibling
+`FACTORIES_ORM.md` before creating or changing ORM factories and merge its template.
+
+Generate complex typed test data through Polyfactory classes. Call factories directly in the test
+body and pass outcome-relevant overrides there. Keep simple scalar values and direct payload
+fragments inline in the test.
+Fixtures provide environment and resources, not generated payloads or model instances.
+Do not generate data in fixtures or arbitrary helper functions, wrap factories in `make_*`
+helpers, or use `@register_fixture` / `register_fixture(...)`.
+
+| Need | Call |
+|---|---|
+| Pydantic model | `ItemSchemaFactory.build(**overrides)` |
+| Dataclass | `ItemFactory.build(**overrides)` |
+| TypedDict | `ItemPayloadFactory.build(**overrides)` |
+| Several values | `Factory.batch(n, **overrides)` |
+
+A new typed model used in tests gets a factory class in `tests/factories.py`.
+Overrides in the test beat factory defaults.
+
+```python
+from tests.factories import ItemSchemaFactory
+
+def test_user():
+    payload = ItemSchemaFactory.build(title="x")
+```
+
+## Pull more detail when needed
+
+Read the sibling file only for that branch — do not load all of them by default.
+
+| When | Read |
+|---|---|
+| Field defaults, `Use` / `Ignore` / `Require`, `PostGenerated`, nested factory fields | sibling `FIELDS.md` |
+| `NewType` / custom type fails to generate, or many factories need the same type | sibling `CUSTOM_TYPES.md` |
+| Exhaustive `Literal` / union variants with few instances | sibling `COVERAGE.md` |

@@ -1,123 +1,168 @@
-# Database session adapter
+# Database adapter
 
 Copy this module to `project/infrastructure/adapters/database.py` when the package does not
-already define `asession` / `atransaction`. Repositories import these helpers; services and use
-cases do not open sessions.
+already define a database adapter. Register `Database` in `Container`; repositories obtain
+sessions through `Container().database`. Entities never open sessions, and use cases use only
+the transaction context — they do not manipulate `AsyncSession`.
 
-`Settings` must expose `get_database_dsn()`, `DB_SCHEMA`, and `DATABASE_PRE_PING` (see below).
+`Settings` must expose `SQLALCHEMY_DATABASE_DSN`, `DB_SCHEMA`, and the SQLAlchemy pool settings
+(see below).
 
 ```python
+import asyncio
 import contextvars
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from functools import lru_cache
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.sql.schema import MetaData
 
-from project.settings import Settings
-
-asession_storage: contextvars.ContextVar[AsyncSession | None] = contextvars.ContextVar(
-    "current_session",
-    default=None,
-)
+from project.settings import Settings, SettingsValidator
 
 
-def database_dsn() -> str:
-    dsn = Settings().get_database_dsn()
-    if not dsn:
-        msg = "Database is not configured: set SQLALCHEMY_DATABASE_DSN or DB_* variables"
-        raise RuntimeError(msg)
-    return str(dsn)
+class Database:
+    """Own the engine, sessions, transactions, and pool lifecycle."""
 
+    def __init__(self, settings: SettingsValidator | None = None) -> None:
+        settings = settings or Settings()
+        dsn = settings.SQLALCHEMY_DATABASE_DSN
+        if not dsn:
+            msg = "Database is not configured: set SQLALCHEMY_DATABASE_DSN or DB_* variables"
+            raise RuntimeError(msg)
 
-def _engine_connect_args() -> dict:
-    connect_args: dict = {}
-    schema = Settings().DB_SCHEMA
-    if schema:
-        connect_args["server_settings"] = {"search_path": schema}
-    return connect_args
+        connect_args: dict = {}
+        if settings.DB_SCHEMA:
+            connect_args["server_settings"] = {"search_path": settings.DB_SCHEMA}
 
+        self._engine = create_async_engine(
+            str(dsn),
+            pool_pre_ping=settings.SQLALCHEMY_DATABASE_PRE_PING,
+            pool_size=settings.SQLALCHEMY_POOL_SIZE,
+            max_overflow=settings.SQLALCHEMY_MAX_OVERFLOW,
+            connect_args=connect_args,
+        )
+        self._sessionmaker = async_sessionmaker(
+            self._engine,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        self._current_session: contextvars.ContextVar[AsyncSession | None] = contextvars.ContextVar(
+            f"database_session_{id(self)}",
+            default=None,
+        )
+        self._session_owner: contextvars.ContextVar[asyncio.Task | None] = contextvars.ContextVar(
+            f"database_session_owner_{id(self)}",
+            default=None,
+        )
 
-@lru_cache  # process-wide pool; cache_clear() after a DSN override
-def aengine_factory() -> AsyncEngine:
-    return create_async_engine(
-        database_dsn(),
-        pool_pre_ping=Settings().DATABASE_PRE_PING,
-        connect_args=_engine_connect_args(),
-    )
+    @property
+    def engine(self) -> AsyncEngine:
+        """Expose the engine only to lifecycle integrations such as sqladmin and metrics."""
+        return self._engine
 
+    def _assert_session_owner(self) -> None:
+        owner = self._session_owner.get()
+        if owner is not None and owner is not asyncio.current_task():
+            msg = "An AsyncSession cannot be shared across concurrent asyncio tasks"
+            raise RuntimeError(msg)
 
-@lru_cache  # stays bound to the cached engine; not a session cache
-def async_sessionmaker_factory():
-    return async_sessionmaker(aengine_factory(), autoflush=False, expire_on_commit=False)
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncSession]:
+        """Reuse this task's session, or open and close one for the caller."""
+        current = self._current_session.get()
+        if current is not None:
+            self._assert_session_owner()
+            yield current
+            return
 
-
-async def create_all_tables(metadata) -> None:
-    """Create ORM tables; used in tests and e2e setup."""
-    engine = aengine_factory()
-    async with engine.begin() as conn:
-        await conn.run_sync(metadata.create_all, checkfirst=True)
-
-
-@asynccontextmanager
-async def asession():
-    """Reuse the current ContextVar session, otherwise open one and clean it up on exit."""
-    current_session = asession_storage.get()
-
-    if current_session:
-        yield current_session
-    else:
-        async_session = async_sessionmaker_factory()
-        async with async_session() as session:
-            token = asession_storage.set(session)
+        async with self._sessionmaker() as session:
+            session_token = self._current_session.set(session)
+            owner_token = self._session_owner.set(asyncio.current_task())
             try:
                 yield session
             finally:
-                asession_storage.reset(token)
+                self._session_owner.reset(owner_token)
+                self._current_session.reset(session_token)
 
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[AsyncSession]:
+        """Begin a transaction, or join the transaction already active in this task."""
+        async with self.session() as session:
+            if session.in_transaction():
+                yield session
+            else:
+                async with session.begin():
+                    yield session
 
-@asynccontextmanager
-async def atransaction():
-    """Begin a transaction, or a savepoint when already inside one."""
-    current_session = asession_storage.get()
-
-    if current_session:
-        if current_session.in_transaction():
-            async with current_session.begin_nested():
-                yield current_session
-        else:
-            async with current_session.begin():
-                yield current_session
-    else:
-        async with asession() as session, session.begin():
+    @asynccontextmanager
+    async def savepoint(self) -> AsyncIterator[AsyncSession]:
+        """Create an explicit savepoint inside the current transaction."""
+        session = self._current_session.get()
+        if session is None or not session.in_transaction():
+            raise RuntimeError("savepoint() requires an active transaction()")
+        self._assert_session_owner()
+        async with session.begin_nested():
             yield session
 
+    async def create_all_tables(self, metadata: MetaData) -> None:
+        """Create ORM tables for tests and local/e2e setup."""
+        async with self._engine.begin() as connection:
+            await connection.run_sync(metadata.create_all, checkfirst=True)
 
-@asynccontextmanager
-async def current_atransaction():
-    """Join the open transaction, or begin one if none is active."""
-    current_session = asession_storage.get()
-
-    if current_session:
-        if current_session.in_transaction():
-            yield current_session
-        else:
-            async with current_session.begin():
-                yield current_session
-    else:
-        async with asession() as session, session.begin():
-            yield session
+    async def close(self) -> None:
+        """Dispose the connection pool during application shutdown."""
+        await self._engine.dispose()
 ```
+
+Register the adapter without exposing its internal helpers:
+
+```python
+class Services:
+    database = LazyService("project.infrastructure.adapters.database:Database")
+```
+
+At process shutdown, after dependants stop accepting work:
+
+```python
+await Container().database.close()
+```
+
+## Contract
+
+| Need | Call |
+|---|---|
+| Repository read | `async with Container().database.session() as session` |
+| Repository write | `async with Container().database.transaction() as session` |
+| Multi-repository unit of work | `async with Container().database.transaction(): ...` |
+| Deliberate partial rollback | `async with Container().database.savepoint(): ...` |
+| SQLAdmin / pool monitoring | `Container().database.engine` |
+| Test/e2e schema setup | `await database.create_all_tables(metadata)` |
+| Process shutdown | `await database.close()` |
+
+`transaction()` joins an active transaction. It does not create a savepoint for every repository
+call; `savepoint()` makes that cost and rollback scope explicit. Repositories may use the yielded
+session. A use case may open `transaction()` but must ignore the yielded `AsyncSession` and call
+repositories normally.
+
+`ContextVar` reuse is sequential within one asyncio task. The adapter rejects a propagated session
+when a child task tries to use it. Do not spawn concurrent database work inside `session()` or
+`transaction()`; start each concurrent operation outside the transaction so it gets its own session.
+
+`session()` is a repository operation, not a use-case unit-of-work context. A use case that combines
+reads and writes opens `transaction()` first so SQLAlchemy's implicit transaction from a read cannot
+be mistaken for an owned commit boundary.
 
 ## Settings contract
 
-Add these fields and methods to `SettingsValidator` if missing (`python-settings`).
-`SQLALCHEMY_DATABASE_DSN` wins; otherwise assemble from `DB_*`.
+Add these fields and methods to `SettingsValidator` if missing (`python-architecture/context/python-settings.mdc`).
+`SQLALCHEMY_DATABASE_DSN` wins; otherwise assemble it from `DB_*`.
 
 ```python
 from urllib.parse import quote_plus
 
 from pydantic import PostgresDsn, SecretStr, model_validator
 from pydantic_settings import BaseSettings
+
 
 class SettingsValidator(BaseSettings):
     DB_HOST: str | None = None
@@ -127,8 +172,9 @@ class SettingsValidator(BaseSettings):
     DB_USER: str | None = None
     DB_PASSWORD: SecretStr | None = None
     SQLALCHEMY_DATABASE_DSN: PostgresDsn | None = None
-    DATABASE_PRE_PING: bool = False
-    E2E_TEST_POSTGRES_DSN: str | None = None
+    SQLALCHEMY_DATABASE_PRE_PING: bool = False
+    SQLALCHEMY_POOL_SIZE: int = 5
+    SQLALCHEMY_MAX_OVERFLOW: int = 10
 
     @model_validator(mode="after")
     def build_sqlalchemy_database_dsn(self) -> "SettingsValidator":
@@ -144,17 +190,15 @@ class SettingsValidator(BaseSettings):
         return self
 
     def database_is_configured(self) -> bool:
-        return bool(self.SQLALCHEMY_DATABASE_DSN or self.E2E_TEST_POSTGRES_DSN)
-
-    def get_database_dsn(self) -> PostgresDsn | str | None:
-        if self.SQLALCHEMY_DATABASE_DSN:
-            return self.SQLALCHEMY_DATABASE_DSN
-        return self.E2E_TEST_POSTGRES_DSN
+        return bool(self.SQLALCHEMY_DATABASE_DSN)
 ```
+
+If persistence is optional, check `Settings().database_is_configured()` before resolving
+`Container().database`; the `Database` constructor fails clearly when no DSN exists.
 
 ## Test fixtures
 
-Copy `init_database` and `asession` from the `python-tests` rule (`CONFTEST_DATABASE.md`) into
-`tests/conftest.py`.
-After a DSN override, `cache_clear()` the factories. Nested transaction + rollback isolates rows.
-Persist test rows with `create_async` (`python-polyfactory`) while this `asession` fixture is active.
+Merge the database fixtures from the `python-tests` rule (`CONFTEST_DATABASE.md`) into
+`tests/conftest.py`. They replace the Container's `database` adapter for each test and roll back
+the outer transaction. Persist rows with `create_async` (`python-polyfactory`) while the
+`database_session` fixture is active.

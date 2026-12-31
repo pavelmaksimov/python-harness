@@ -1,0 +1,35 @@
+---
+description: MUST USE for finding reusable FSM, retry, HTTP or speech helpers and selected integration rules.
+alwaysApply: true
+---
+
+# Python libraries
+
+Before designing or reviewing a reusable infrastructure helper or its caller, match the need
+below and read its design rule. Read the implementation template only when adding, adapting,
+or reviewing the helper itself. Use only rows whose design rule is installed in the target
+repository.
+
+| Need | Existing helper | Design | Implementation template |
+|---|---|---|---|
+| Finite persisted lifecycle with a meaningful transition graph | `StateMachine` / `AsyncStateMachine` | [`python-fsm`](python-fsm.mdc) | `python-libs/FSM.md` |
+| Smallest independently repeatable transient adapter operation; idempotent writes and per-attempt timeout | `retry_on_exception` / `retry_unless_exception` | [`python-retry`](python-retry.mdc) | `python-libs/RETRY.md` |
+| Outbound HTTP adapter using the developer-selected async or sync client | `AsyncApi` / `SyncApi` | [`python-base-client`](python-base-client.mdc) | `python-libs/ASYNC_CLIENT.md` or `python-libs/SYNC_CLIENT.md` |
+| OpenAI speech-to-text or text-to-speech through the existing LLM client | `stt` / `tts` | this rule | `python-libs/SPEECH.md` |
+| Operator CRUD UI over SQLAlchemy ORM models | sqladmin `Admin` / `ModelView` | [`python-sqladmin`](python-sqladmin.mdc) | upstream package `sqladmin[auth]` |
+| Rate limiting inbound FastAPI routes (Redis-backed) | fastapi-limiter `RateLimiter` | [`python-fastapi-limiter`](python-fastapi-limiter.mdc) | upstream package `fastapi-limiter` |
+| User JWT authentication on FastAPI routes | PyJWT + pwdlib in `libs/security.py` | [`python-jwt`](python-jwt.mdc) | `python-libs/SECURITY.md` |
+
+Templates are named by rule dir (`<rule dir>/<file>.md`); at install they are
+rendered into the target modules.
+
+Use ordinary conditionals for independent flags or lifecycles without a meaningful transition
+graph.
+
+## Speech
+
+Dependencies: `openai`, `pydub`, and system `ffmpeg` (`uv add openai pydub`).
+Render `python-libs/SPEECH.md` into `project/infrastructure/adapters/speech.py`
+(copy only if missing).
+- Telegram voice messages: download as bytes (`download_as_bytearray()`),
+  pass `bytes` to `stt`.

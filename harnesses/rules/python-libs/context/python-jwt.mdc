@@ -1,0 +1,108 @@
+---
+description: MUST USE for implementing JWT user authentication in FastAPI — password verification, token claims, use cases and HTTP boundaries
+globs:
+  - "**/security.py"
+  - "**/endpoints.py"
+  - "**/components/users/use_cases.py"
+alwaysApply: false
+---
+
+# JWT authentication
+
+Use PyJWT and pwdlib: `uv add pyjwt "pwdlib[argon2,bcrypt]"` for the supplied
+Argon2 + legacy bcrypt template. If no bcrypt hashes exist, omit BcryptHasher
+and its extra together. Render sibling `SECURITY.md` into `project/libs/security.py`.
+This bundle targets FastAPI with SQLAlchemy persistence; preserve an existing
+identity system rather than creating a second user model.
+
+## Ownership
+
+- `users/models.py`: `UserORM`, with domain ID, unique login/email,
+  `password_hash` and `is_active`. Preserve existing table names and data.
+- `users/entities.py`: domain user, without ORM dependencies. Treat password
+  hashes as credentials; exclude them from repr, logs and response schemas.
+- `users/repositories.py`: map ORM rows to domain values; provide lookup by
+  login/ID and password-hash update. A generic repository is optional.
+- `users/use_cases.py`: login and current-user resolution. Own password checking,
+  disabled-user policy, rehash persistence and token issuance. Return safe outcomes.
+- `users/schemas.py`: `Token(access_token: str, token_type: str = "bearer")`
+  and `CurrentUser(id: UserIdT, email: str, is_active: bool)`.
+- `users/endpoints.py`: parse requests, call use cases, map successful outcomes
+  to schemas. Never receive an ORM row or translate application exceptions here.
+- `libs/security.py`: hash/verify, encode/decode; no FastAPI or ORM imports.
+
+## Configuration and token contract
+
+Declare required `SECRET_KEY: SecretStr`, `JWT_ALGORITHM: str = "HS256"`,
+and a positive `ACCESS_TOKEN_EXPIRE_MINUTES` in Settings. Provision the signing
+key through the project's secret-management process; never print or commit it.
+Use a separate admin session signing key when the admin panel is selected.
+The algorithm comes from trusted configuration, never from the token header.
+Cross-service/asymmetric verification needs an explicit key, issuer and audience
+contract plus `pyjwt[crypto]`; do not reuse the symmetric template unchanged.
+
+Require both `exp` and `sub` when decoding, validate expiry and signature, and
+reject an empty/non-string subject. Use one stable subject representation
+(`str(user.id)` for a single user kind). Convert it to the domain ID at the
+authentication boundary; malformed values become `TokenInvalidError`.
+
+`TokenExpiredError` and `TokenInvalidError` subclass `AuthError`. Preserve those
+types until the app's centralized error handler maps them to safe 401 responses
+with `WWW-Authenticate: Bearer`. Framework dependency errors remain framework
+errors; handle Starlette HTTPException centrally to preserve its status/headers
+(`python-architecture/python-exceptions.mdc`).
+
+## Login use case
+
+1. Find the user by login through its repository.
+2. Verify the supplied password against the stored hash, or `DUMMY_HASH` when
+   the user is absent. This reduces the obvious timing difference; it does not
+   guarantee constant-time end-to-end authentication.
+3. Reject absent users and invalid passwords with the same safe `AuthError`.
+   Reject disabled users before issuing a token and on each protected request.
+4. Persist a returned replacement hash after successful verification.
+5. Issue a bounded-lifetime access token. Hashing is CPU work: offload it from
+   async request loops using the project's bounded worker/thread mechanism.
+
+Password-form login requires `python-multipart`. Add login rate limits when
+selected; never log raw passwords, tokens, or hashes.
+
+## Thin HTTP adapters
+
+Example assumes the use cases above are registered in Container. `login.run`
+returns an access-token string; `current_user.run` returns a safe domain user.
+
+```python
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+
+from project.components.users.schemas import CurrentUser, Token
+from project.container import Container
+
+router = APIRouter(prefix="/users")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="users/v1/token")
+
+@router.post("/v1/token", response_model=Token)
+async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> Token:
+    token = await Container().login.run(form.username, form.password)
+    return Token(access_token=token)
+
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> CurrentUser:
+    user = await Container().current_user.run(token)
+    return CurrentUser(id=user.id, email=user.email, is_active=user.is_active)
+```
+
+Protect routes with `Depends(get_current_user)`. The OAuth2 token response stays
+bare: Swagger expects `access_token` at the top level, not inside an envelope.
+Other responses follow the application's normal schema contract.
+
+## Checks
+
+Test the public flow: valid login, wrong/unknown credentials, disabled user,
+malformed/tampered/expired token, missing expiry/subject, and rehash persistence.
+Use modular tests with injected boundaries; add isolated database integration
+tests for persistence. Freeze time for expiry boundaries instead of sleeping
+(`python-freezegun/python-freezegun.mdc`).
+`jwt` and `pwdlib` remain restricted to the `libs` layer in `layers.toml`.

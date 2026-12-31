@@ -1,0 +1,70 @@
+---
+description: MUST USE for declaring application settings, secret fields or test configuration overrides.
+alwaysApply: true
+---
+
+# Settings
+
+Application config is `SettingsValidator` (pydantic-settings `BaseSettings`, Pydantic v2) wrapped as
+`Settings = LazyInit(SettingsValidator)` in `project/settings.py`.
+If that module is missing, copy sibling `SETTINGS.md` into `project/settings.py`.
+`LazyInit` comes from `python-di.mdc` (sibling `STRUCTURES.md` → `project/libs/structures.py`).
+
+## Env contract
+
+Field names **are** the environment variable names (`UPPER_SNAKE`).
+pydantic-settings reads process env, then `env_file` (repo-root `.env`).
+Keep `env.example` in sync with required fields (no secret values). Do not commit `.env`.
+
+```python
+from pathlib import Path
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from project.libs.structures import LazyInit
+
+class SettingsValidator(BaseSettings):
+    LOG_LEVEL: str = "INFO"
+    API_KEY: SecretStr  # required — no default
+
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).parent.parent / ".env",
+        extra="ignore",
+    )
+
+Settings = LazyInit(SettingsValidator)
+```
+
+- Secrets: `SecretStr`; unwrap with `.get_secret_value()` at the call site.
+- Closed env names: `Enum` (`Envs`).
+- Derived values: `@model_validator` on `SettingsValidator`. Adapter-specific fields (DSN, …)
+  stay in that adapter's contract.
+- Logging (`python-logging.mdc`): `LOG_LEVEL`; `Constants.LOG_FORMAT` when the formatter is shared.
+  Follow `python-development-rules.mdc` for technology-specific log-level fields.
+- Read config through Settings fields, not `os.getenv` / `os.environ`.
+- `extra="ignore"` ignores undeclared dotenv entries rather than retaining them on Settings.
+  Unrelated process environment variables are not extra model fields. Application loading
+  is not permission for an agent to inspect secrets; inspect `env.example` and declarations.
+
+## Call through the proxy
+
+```python
+Settings().PARAM          # yes
+settings = Settings()     # no — do not bind the proxy
+```
+
+Do not pass `Settings()` as a default argument (it freezes values at import).
+Do not store `Settings` on `self` in `__init__`.
+
+## Constants vs Settings
+
+- **Settings fields** — values that change per environment (env / `.env`).
+- **`Constants`** (same module) — operational values shared across components that are not env-backed.
+- Domain literals stay next to the domain code.
+
+## Tests
+
+- `Settings.local(**kwargs)` — `ContextVar`, current context (also propagated by `asyncio.to_thread`).
+- `Settings.override(**kwargs)` — process singleton, for workers that do not propagate context.
+  It affects concurrent callers too; use only in serialized tests.

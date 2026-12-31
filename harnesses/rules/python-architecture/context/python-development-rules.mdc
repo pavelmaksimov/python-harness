@@ -1,0 +1,82 @@
+---
+description: MUST USE for implementing context managers, bounded concurrency or configurable library logging.
+alwaysApply: true
+---
+
+# Python development rules
+
+## Module exports
+
+Do not add `__all__` to modules by default. Keep the public surface implicit through
+module names that do not start with `_`; use a leading underscore for private helpers.
+Add `__all__` only when a concrete compatibility or tooling requirement calls for it.
+
+## Context managers
+
+Prefer `contextlib.contextmanager` / `asynccontextmanager` for a simple acquire/yield/release
+lifecycle. Use class-based context managers when the object itself owns a reusable lifecycle
+or must implement an existing protocol; preserve working library context managers.
+
+## Bounded concurrency
+
+Parallelize independent I/O when it benefits the task. Create one shared
+`asyncio.Semaphore` per constrained resource and event loop, reused across batches.
+A semaphore bounds active operations, not the number of waiting tasks: use bounded batches
+or workers for large/unbounded inputs. Never share an active database session between tasks. Define the positive limit as a descriptive `*_CONCURRENCY_LIMIT` field on
+`SettingsValidator` and construct the semaphore with `Settings().<FIELD>`; never hardcode the
+limit or create a separate semaphore inside each task.
+
+Create semaphores lazily in `project/semaphores.py` using `LazyInit` from `python-di.mdc`. Name each
+property after the constrained resource, not after the numeric limit:
+
+```python
+import asyncio
+from functools import cached_property
+
+from project.libs.structures import LazyInit
+from project.settings import Settings
+
+class SemaphoresContainer:
+    @cached_property
+    def external_api_requests(self) -> asyncio.Semaphore:
+        return asyncio.Semaphore(Settings().EXTERNAL_API_CONCURRENCY_LIMIT)
+
+Semaphores = LazyInit(SemaphoresContainer)
+```
+
+Acquire the shared semaphore only around the operation whose concurrency it limits:
+
+```python
+async def fetch(client, url):
+    async with Semaphores().external_api_requests:
+        return await client.get(url)
+```
+
+Create/reset this container with the owning event-loop lifecycle; a process singleton must
+not carry loop-bound primitives into a later `asyncio.Runner` or test loop.
+Keep dependent or order-sensitive work sequential.
+
+## Configurable logging
+
+When a module or library needs a log level different from root, add a descriptive
+`*_LOG_LEVEL` field to `SettingsValidator` and pass `Settings().<FIELD>` to its named logger
+configuration. This keeps every log level configurable through environment-backed Settings.
+
+```python
+class SettingsValidator(BaseSettings):
+    HTTP_LOG_LEVEL: str = "INFO"
+
+# Merge this fragment into the application's dictConfig dictionary.
+config = {
+    "loggers": {
+        "zapros": {
+            "level": Settings().HTTP_LOG_LEVEL,
+            "handlers": [],
+            "propagate": True,
+        }
+    },
+}
+```
+
+The rule that owns the technology chooses the Settings field and logger names. Use the root
+`Settings().LOG_LEVEL` when a separate level is unnecessary.

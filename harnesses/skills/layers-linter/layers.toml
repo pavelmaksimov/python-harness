@@ -1,4 +1,4 @@
-# python-structure layout. Package root is `project/` — substitute if the repo differs.
+# python-architecture layout. Package root is `project/` — substitute if the repo differs.
 # Copy to the repository root. Each module must match exactly one layer.
 
 exclude_modules = ["*.__init__"]
@@ -9,6 +9,9 @@ exclude_modules = ["*.__init__"]
 description = "Shared types, exceptions, schemas, settings, logger, reusable libs"
 contains_modules = [
     "project.datatypes",
+    "*.datatypes",
+    "project.base.schemas",
+    "project.semaphores",
     "project.logger",
     "project.settings",
     "project.libs",
@@ -42,39 +45,49 @@ contains_modules = [
     "project.base.repositories",
     "project.base.repositories.*",
 ]
-depends_on = ["adapters", "libs", "repositories"]
+depends_on = ["adapters", "dicontainer", "domain", "libs", "repositories"]
 
-[layers.services]
-description = "Stateless domain behavior; collaborators via Container() and Protocols"
+[layers.domain]
+description = "Rich domain Entities and pure domain functions; no I/O, Container, or frameworks"
 contains_modules = [
-    "project.components.*.service",
-    "project.components.*.service.*",
-    "project.components.*.ai",
-    "project.components.*.ai.*",
+    "project.components.*.entities",
+    "project.components.*.entities.*",
 ]
 exclude_modules = ["*.exceptions", "*.interfaces", "*.schemas", "*.enums"]
-depends_on = ["dicontainer", "libs", "services"]
+depends_on = ["libs", "domain"]
 
 [layers.usecases]
-description = "I/O orchestration; no SQLAlchemy, AsyncSession, or Redis client"
+description = "I/O orchestration and AI agents; no SQLAlchemy, AsyncSession, or Redis client"
 contains_modules = [
     "project.components.*.use_cases",
     "project.components.*.use_cases.*",
     "project.components.*.validation",
-    "project.components.*.validation.*",
+    "project.components.*.ai",
+    "project.components.*.ai.*",
 ]
-depends_on = ["dicontainer", "services", "libs", "usecases"]
+exclude_modules = ["*.exceptions", "*.interfaces", "*.schemas", "*.enums"]
+depends_on = ["dicontainer", "domain", "libs", "usecases"]
 
 [layers.dicontainer]
 description = "LazyInit composition root (LazyService paths are strings, not imports)"
 contains_modules = ["project.container"]
 depends_on = ["libs"]
 
+[layers.admin]
+description = "Admin panel over ORM models (sqladmin); empty unless an admin panel is installed"
+contains_modules = [
+    "project.infrastructure.apps.admin",
+    "project.infrastructure.apps.admin.*",
+]
+depends_on = ["libs", "adapters", "repositories"]
+
 [layers.presentation]
 description = "HTTP, CLI, and bot I/O: endpoints, handlers, app factory, framework helpers"
 contains_modules = [
     "project.infrastructure.apps",
     "project.infrastructure.apps.*",
+    "project.infrastructure.base.cli",
+    "project.infrastructure.base.cli.*",
     "project.infrastructure.utils",
     "project.infrastructure.utils.*",
     "project.infrastructure.base.telegram",
@@ -88,7 +101,8 @@ contains_modules = [
     "project.components.*.cli",
     "project.components.*.cli.*",
 ]
-depends_on = ["dicontainer", "usecases", "services", "libs", "presentation"]
+exclude_modules = ["project.infrastructure.apps.admin", "project.infrastructure.apps.admin.*"]
+depends_on = ["dicontainer", "usecases", "libs", "presentation", "admin"]
 
 [libs]
 
@@ -96,13 +110,13 @@ depends_on = ["dicontainer", "usecases", "services", "libs", "presentation"]
 allowed_in = ["adapters", "repositories"]
 
 [libs.fastapi]
-allowed_in = ["presentation"]
+allowed_in = ["presentation", "admin"]
 
 [libs.telegram]
 allowed_in = ["presentation"]
 
 [libs.starlette]
-allowed_in = ["presentation"]
+allowed_in = ["presentation", "admin"]
 
 [libs.sse_starlette]
 allowed_in = ["presentation"]
@@ -110,11 +124,29 @@ allowed_in = ["presentation"]
 [libs.redis]
 allowed_in = ["adapters", "repositories"]
 
-[libs.httpx]
+[libs.valkey]
+allowed_in = ["adapters", "repositories"]
+
+[libs.sqladmin]
+allowed_in = ["admin"]
+
+[libs.fastapi_limiter]
+allowed_in = ["presentation", "adapters"]
+
+[libs.jwt]
+allowed_in = ["libs"]
+
+[libs.pwdlib]
+allowed_in = ["libs"]
+
+[libs.zapros]
 allowed_in = ["adapters"]
 
+[libs.httpx]
+allowed_in = []  # use zapros
+
 [libs.requests]
-allowed_in = []  # use httpx
+allowed_in = []  # use zapros
 
 [libs.pandas]
 allowed_in = []

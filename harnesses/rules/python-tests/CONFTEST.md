@@ -1,7 +1,8 @@
 # Pytest conftest fixtures
 
 Copy into `tests/conftest.py` (merge with existing fixtures; do not overwrite without asking).
-HTTP mock fixtures can be taken as-is. Wire `app` to the package.
+Select only fixtures and imports for installed clients. The FastAPI fixture is optional;
+wire `app` to the package only when it exists.
 
 Shared fixtures stay here. Modular tests live under `tests/test_modules/`; e2e under
 `tests/test_e2e/` (e2e-only fixtures may go in `tests/test_e2e/conftest.py`).
@@ -21,6 +22,9 @@ import respx
 from aioresponses import aioresponses
 from requests_mock import Mocker
 from starlette.testclient import TestClient
+from zapros import Response
+from zapros.matchers import path
+from zapros.mock import Mock, MockRouter, mock_http
 
 from project.container import Container
 from project.infrastructure.apps.api import app
@@ -41,16 +45,24 @@ def reset_container():
 
 
 @pytest.fixture
-def api_client() -> TestClient:
-    return TestClient(app)
+def api_client() -> Generator[TestClient]:
+    with TestClient(app) as client:
+        yield client
 
 
 # --- HTTP mocks (take as-is) -------------------------------------------------
 
 
 @pytest.fixture
+def zapros_mocks() -> Generator[MockRouter]:
+    """Mock zapros, including clients built inside adapters (``mock_http`` global router)."""
+    with mock_http() as router:
+        yield router
+
+
+@pytest.fixture
 def httpx_responses() -> Generator[respx.Router]:
-    """Mock httpx: same ``Router`` as ``respx`` (``httpx_responses.get(url).mock(...)``)."""
+    """Mock httpx-based clients (the openai SDK): same ``Router`` as ``respx`` (``httpx_responses.get(url).mock(...)``)."""
     with respx.mock as router:
         yield router
 
@@ -101,6 +113,17 @@ Set `asyncio_mode = auto` in `pytest.ini` (or `[tool.pytest.ini_options]`) when 
 
 ```python
 import httpx
+
+from zapros import Response
+from zapros.matchers import path
+from zapros.mock import Mock
+
+
+def test_zapros(zapros_mocks):
+    zapros_mocks.add(
+        Mock.given(path("/data")).respond(Response(200, json={"result": "ok"})),
+    )
+
 
 def test_httpx(httpx_responses):
     httpx_responses.get("https://api.example.com/data").mock(

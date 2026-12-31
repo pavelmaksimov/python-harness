@@ -1,0 +1,118 @@
+---
+description: MUST USE for adding authenticated SQLAdmin views and controlling their exposed operations.
+globs:
+  - "**/apps/admin.py"
+alwaysApply: false
+---
+
+# sqladmin admin panel
+
+Runtime: sqladmin (`uv add "sqladmin[auth]"`). Install only with the database bundle
+(`python-sqlalchemy` + `python-db-sessions/python-db-sessions.mdc`).
+
+Views live in `project/infrastructure/apps/admin.py` and are mounted from
+`project/infrastructure/apps/api.py`. Reuse `Container().database.engine`
+(`python-db-sessions/python-db-sessions.mdc`); sqladmin opens its own sessions. Admin is the
+one presentation-side module allowed to import ORM models. Its direct CRUD bypasses
+domain behavior: expose only operations that are safe under database constraints, or
+route a custom action through the application boundary. Domain code never imports admin.
+
+```python
+from fastapi import FastAPI
+from sqladmin import Admin, ModelView
+
+from project.components.users.models import UserORM
+from project.container import Container
+from project.settings import Settings
+
+class UserAdmin(ModelView, model=UserORM):
+    name_plural = "Users"
+    category = "Accounts"
+    column_list = [UserORM.id, UserORM.email, UserORM.created_at]
+    column_details_list = [UserORM.id, UserORM.email, UserORM.created_at]
+    column_export_list = [UserORM.id, UserORM.email, UserORM.created_at]
+    form_columns = [UserORM.email]
+    can_delete = False  # Enable only if bypassing domain deletion behavior is intentional.
+    can_create = False  # Use the normal account-creation flow, which hashes passwords.
+
+def mount_admin(app: FastAPI) -> None:
+    admin = Admin(
+        app,
+        Container().database.engine,
+        authentication_backend=AdminAuth(secret_key=Settings().ADMIN_SESSION_SECRET.get_secret_value()),
+    )
+    admin.add_view(UserAdmin)
+```
+
+Register a `ModelView` subclass for each model. Set list, detail, export and form
+columns explicitly rather than depending on version-specific defaults. Exclude secrets and server-side
+columns (`password_hash`, `created_at`) from forms.
+
+## Authentication
+
+Always authenticate the panel (`sqladmin[auth]`). Subclass
+`sqladmin.authentication.AuthenticationBackend` (`login` / `logout` / `authenticate`). The backend supplies its session middleware;
+do not add a duplicate application middleware just for the admin panel. Operator credentials come
+from Settings (`ADMIN_USER` / `ADMIN_PASSWORD`), never from code.
+
+```python
+import secrets
+
+from sqladmin.authentication import AuthenticationBackend
+from starlette.requests import Request
+
+from project.settings import Settings
+
+class AdminAuth(AuthenticationBackend):
+    async def login(self, request: Request) -> bool:
+        form = await request.form()
+        username_ok = secrets.compare_digest(
+            str(form.get("username", "")).encode(), Settings().ADMIN_USER.encode(),
+        )
+        password_ok = secrets.compare_digest(
+            str(form.get("password", "")).encode(),
+            Settings().ADMIN_PASSWORD.get_secret_value().encode(),
+        )
+        granted = username_ok and password_ok
+        request.session.clear()
+        if granted:
+            request.session.update({"admin": True})
+        return granted
+
+    async def logout(self, request: Request) -> bool:
+        request.session.clear()
+        return True
+
+    async def authenticate(self, request: Request) -> bool:
+        return bool(request.session.get("admin"))
+
+```
+
+Declare required `ADMIN_SESSION_SECRET: SecretStr`, `ADMIN_USER: str`, and
+`ADMIN_PASSWORD: SecretStr` in `settings.py`
+(`python-architecture/python-settings.mdc`).
+
+## layers.toml
+
+```toml
+[layers.admin]
+description = "Admin panel over ORM models; the only presentation-side module importing models"
+contains_modules = [
+    "project.infrastructure.apps.admin",
+    "project.infrastructure.apps.admin.*",
+]
+depends_on = ["libs", "adapters", "repositories"]
+
+[libs.sqladmin]
+allowed_in = ["admin"]
+```
+
+Exclude the admin module from the broad presentation glob so it belongs to one layer.
+Allow FastAPI and Starlette in `admin` for the mounting/authentication boundary.
+Add `"admin"` to `[layers.presentation]` `depends_on`. Add `"admin"` to
+`[libs.sqlalchemy]` `allowed_in` only when the admin module imports `sqlalchemy` directly.
+
+## Tests
+
+Cover the panel in e2e (`python-tests/python-tests.mdc`): login rejects wrong credentials, list and detail
+render for an authenticated operator. Do not unit-test sqladmin itself.

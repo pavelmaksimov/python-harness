@@ -1,0 +1,70 @@
+---
+description: MUST USE for managing async database sessions, transactions, engines and settings.
+globs:
+  - "**/adapters/database.py"
+  - "**/container.py"
+  - "**/repositories.py"
+alwaysApply: false
+---
+
+# Database adapter
+
+Runtime: SQLAlchemy 2 async (`asyncpg`). One `Database` object owns the engine, sessionmaker,
+task-local session, transaction contexts, schema setup, and pool shutdown. If it is missing,
+render sibling `DATABASE.md` into `project/infrastructure/adapters/database.py`, merge its
+Settings contract, and register it in the Container:
+
+```python
+class Services:
+    database = LazyService("project.infrastructure.adapters.database:Database")
+```
+
+## Interface
+
+| Need | Call |
+|---|---|
+| Repository read | `async with Container().database.session() as session` |
+| Repository write | `async with Container().database.transaction() as session` |
+| Multi-repository unit of work | `async with Container().database.transaction(): ...` |
+| Deliberate partial rollback | `async with Container().database.savepoint(): ...` |
+| SQLAdmin / monitoring | `Container().database.engine` |
+| Test/e2e schema setup | `await database.create_all_tables(metadata)` |
+| Process shutdown | `await Container().database.close()` |
+
+Repositories may use the yielded `AsyncSession`. Use cases never do: they open a transaction
+context, call repositories, and let the adapter own commit/rollback. Entities never resolve the
+Container or open sessions.
+
+`transaction()` starts a transaction or joins the one already active in the current task.
+Nested repository writes therefore share the use-case unit of work. It does not silently create
+a savepoint; call `savepoint()` only when partial rollback is part of the scenario.
+
+Do not call `session.commit()` or `session.close()` in repositories. Do not create private engines
+or sessionmakers. `Database.close()` disposes the pool during application shutdown; replacing or
+resetting the Container does not close resources automatically.
+
+## Concurrency and configuration
+
+An `AsyncSession` is not concurrency-safe. The adapter rejects a task that inherited another
+task's session through `ContextVar`; start concurrent database operations outside an open
+`session()` / `transaction()` so each task obtains its own session.
+
+Do not hold `session()` or `transaction()` open across a FastAPI streaming generator or
+cancellable external/LLM I/O: complete fast DB phases before the cancellable block. For
+post-cancel DB cleanup writes, use `anyio.CancelScope(shield=True)` inside AnyIO/Starlette
+streaming scopes (`python-fastapi/python-fastapi.mdc`), or `asyncio.shield(...)` with a fresh
+session in native `asyncio` tasks. For concurrent quotas, idempotency keys, or job queues, use
+atomic database primitives (conditional `UPDATE`, unique constraints, or
+`SELECT ... FOR UPDATE SKIP LOCKED`) instead of Python read-then-write checks.
+
+Get the DSN from `Settings().SQLALCHEMY_DATABASE_DSN` (explicit or assembled from `DB_*`).
+Optional `DB_SCHEMA` becomes `search_path`; pass the configured SQLAlchemy pool settings to the
+engine. If persistence is optional, check `Settings().database_is_configured()` before resolving
+`Container().database`.
+
+Tests provide a `Database` configured for Testcontainers Postgres through
+`Container.local(database=database)`, open one outer transaction per test, and roll it back
+(`python-tests/python-tests.mdc` / `CONFTEST_DATABASE.md`). Factories and repositories automatically join it.
+
+When `python-monitoring/python-monitoring.mdc` is installed, register `Container().database.engine` after metrics
+initialization. SQLAdmin receives that same engine and opens its own sessions.

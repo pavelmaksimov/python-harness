@@ -1,0 +1,78 @@
+---
+description: MUST USE for FastCRUD persistence in repository modules with Container-managed database sessions.
+globs:
+  - "**/repositories.py"
+alwaysApply: false
+---
+
+# FastCRUD repository adapter
+
+Use `FastCRUD(Model)` inside infrastructure repositories for routine async CRUD
+on SQLAlchemy models. This rule covers common API calls and integration with
+`python-sqlalchemy/python-sqlalchemy.mdc`, `python-db-sessions/python-db-sessions.mdc`, and `python-architecture/python-architecture.mdc`. The upstream
+library skill covers advanced and version-specific API details.
+
+## Common API path
+
+- Choose `get(db, id=...)` for one row (`dict | None`), `exists(db, **filters)`
+  for a boolean, and `count(db, **filters)` for a count. Use
+  `get_multi(db, offset=..., limit=..., **filters)` for a page: read its
+  `data` list and, when `return_total_count=True`, its `total_count`.
+- Filter with column keyword arguments: `name="widget"`, `price__gte=10`,
+  `id__in=ids`, or `name__ilike="%widget%"`. Pass only allowed filter columns
+  and operators from request input; do not forward arbitrary query parameters.
+- For related data use `get_joined` / `get_multi_joined` or a set-based SQLAlchemy
+  query. For cursor pagination use `get_multi_by_cursor`. Use SQLAlchemy directly
+  for aggregates, bulk writes, and queries that need SQL features beyond CRUD.
+- Write with `create(db, CreateSchema(...))`,
+  `update(db, UpdateSchema(...), id=...)`, and `delete(db, id=...)`;
+  pass `commit=False` inside a managed transaction. Pass `schema_to_select` to
+  `create` when the created values are needed; otherwise it returns `None`.
+  `return_as_model=True` requires `schema_to_select` on reads and writes.
+
+```python
+from fastcrud import FastCRUD
+from project.container import Container
+
+item_crud = FastCRUD(ItemORM)
+
+async with Container().database.session() as db:
+    item = await item_crud.get(db, id=item_id)
+    page = await item_crud.get_multi(db, offset=0, limit=50, name__ilike="%widget%")
+    rows, total = page["data"], page["total_count"]
+
+async with Container().database.transaction() as db:
+    created = await item_crud.create(
+        db, CreateItemSchema(name="widget"), schema_to_select=ReadItemSchema,
+        commit=False,
+    )
+    await item_crud.update(db, UpdateItemSchema(name="renamed"), id=item_id, commit=False)
+```
+
+Adapt the model, schemas, and filters to the target repository. Map `item`,
+`rows`, and `created` to Entities before returning them.
+
+## Repository boundaries
+
+- Pass the `AsyncSession` from `Container().database.session()` for reads or
+  `Container().database.transaction()` for writes. Do not create another engine
+  or sessionmaker. Never pass a session into an Entity or use case.
+- Pass `commit=False` to `create`, `update`, `delete`, and `db_delete` inside a
+  `Database.transaction()`; `Database` commits or rolls back the whole unit of
+  work. Avoid `upsert()` in a shared unit of work: it has no `commit` option
+  and calls `create()` or `update()` internally. Use SQLAlchemy with the same
+  session for that operation.
+- Build FastCRUD's Pydantic create/update schema inside the repository from
+  domain values. Map selected FastCRUD results to domain Entities before
+  returning.
+- Keep domain invariants in Entities and orchestration in use cases. Generated
+  `crud_router` endpoints call persistence directly, so use explicit FastAPI
+  routes for operations that need those boundaries.
+- Pass an explicit numeric `limit` on lists, and use joined/batched queries
+  instead of a per-row lookup loop. On soft-deleted models, filter reads with
+  `is_deleted=False` (or the configured column); FastCRUD does not add that
+  filter automatically. `delete()` hard-deletes models without a soft-delete
+  column; use `db_delete()` only for intentional hard deletion.
+
+Before changing a FastCRUD call, check the installed package's bundled skill
+and API reference for its version-specific signature and return type.

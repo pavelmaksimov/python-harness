@@ -1,6 +1,6 @@
 ---
 name: patch-linter
-description: Forbids unittest.mock.patch and pytest monkeypatch in tests with the patch-linter CLI (PATCH001). Runs the linter on test paths and replaces patches with injected fakes/stubs. Use when adding patch linting, writing or changing tests that mock collaborators, diagnosing PATCH001, or when the user mentions patch-linter, unittest.mock.patch, or monkeypatch.
+description: MUST USE for configuring patch-linter or diagnosing PATCH001 in tests; replace patches with injected boundaries.
 ---
 
 # patch-linter
@@ -18,8 +18,8 @@ optional linter is also installed — both are fine; this skill is the dedicated
 
 ```bash
 uvx patch-linter --help
-# or: pip install patch-linter / uv tool install patch-linter
-# Flake8 plugin: pip install 'patch-linter[flake8]'
+# or: uv add --dev patch-linter
+# Flake8 plugin: uv add --dev 'patch-linter[flake8]'
 ```
 
 Entry point: `patch-linter`.
@@ -49,10 +49,15 @@ success prints `All checks have been successful!`.
 
 ## Workflow
 
+Use the configured tool version when installed. Limit fixes to the task scope; report
+pre-existing findings separately. Preserve public APIs, protocol method names and runtime
+behavior; a linter finding alone does not authorize a breaking rename or architectural rewrite.
+Existing approval covers the same installation/configuration action; ask only for new scope.
+
 1. Agree the test paths (usually `tests/` or `tests/test_modules/` + `tests/test_e2e/`).
 2. If introducing the linter: **ask before** adding CI / Flake8 `select = PATCH`.
 3. Run `patch-linter` on those paths.
-4. Fix every finding (see below). Prefer injecting a fake over `# noqa: PATCH001`.
+4. Fix task-related findings (see below). Prefer injecting a fake over `# noqa: PATCH001`.
 5. Suppress a line only with explicit user approval (`# noqa: PATCH001` or bare `# noqa`).
 6. Done when the CLI exits 0 (or remaining lines are approved exceptions).
 

@@ -1,0 +1,31 @@
+---
+description: MUST USE for configuring process logging, handlers or named logger levels.
+globs:
+  - "**/logger.py"
+  - "**/infrastructure/apps/**/*.py"
+alwaysApply: false
+---
+
+# Logging setup
+
+Configure logging once with `logging.config.dictConfig` in `setup_logging()` (`project/logger.py`).
+If that module is missing, copy sibling `LOGGER.md` into `project/logger.py`.
+Call it once at process start.
+Call-site hygiene (`logger.exception`, no `extra=`) is `python-tooling`.
+
+Levels come from `Settings()` (`python-settings.mdc`). `LOG_LEVEL` sets the root level; use `NOTSET` on the shared console handler so a more verbose named logger is not filtered out.
+`disable_existing_loggers: False`. Console is `StreamHandler` to stdout.
+Formatter: `Constants.LOG_FORMAT` when present, else `%(asctime)s - %(name)s - %(levelname)s - %(message)s`.
+
+## Library loggers
+
+The base setup does not name frameworks, clients, databases, brokers, or other integrations.
+Technology-specific rules own their logger names and optional `*_LOG_LEVEL` Settings fields.
+Follow `python-development-rules.mdc` when a selected module needs its own configurable level.
+
+## Redaction and sensitive data
+
+Never log credentials, tokens, cookies, authorization/API-key headers, query or path secrets,
+raw request/response payloads, or sensitive personal data — even at `DEBUG`. Log structured
+identifiers (request/correlation ID, route or resource template, status code) instead of raw
+headers or bodies. Scrub or mask secrets at the logging boundary before formatting.
